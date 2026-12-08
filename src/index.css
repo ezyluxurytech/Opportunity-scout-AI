@@ -1,0 +1,218 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  /* Approved OpportunityScout AI Brand Palette */
+  --color-cream: #F7F4EE;
+  --color-gold-accent: #A58A58;
+  --color-gold-hover: #8C7346;
+  --color-gold-deep: #6E562A;
+  --color-on-gold-accent: #252525;
+  --color-charcoal: #252525;
+  --color-soft-beige: #E9E2D6;
+
+  /* Sidebar & Espresso Chrome */
+  --color-sidebar: #252525;
+  --color-on-sidebar: #F7F4EE;
+  --color-sidebar-muted: #B8B0A4;
+
+  /* Semantic Status Tokens */
+  --color-success: #2E6F40;
+  --color-on-success: #FFFFFF;
+  --color-success-container: #E9F3EC;
+  --color-on-success-container: #1D4E2B;
+  --color-warning: #9A5B13;
+  --color-on-warning: #FFFFFF;
+  --color-warning-container: #FBF1E1;
+  --color-on-warning-container: #6E3E09;
+
+  /* Light Surface System (Cream #F7F4EE, White #FFFFFF, Soft Beige #E9E2D6, Charcoal #252525, Muted Gold #A58A58) */
+  --color-light-primary: #8A6F3E;
+  --color-light-on-primary: #FFFFFF;
+  --color-light-primary-container: #735B30;
+  --color-light-on-primary-container: #F7F4EE;
+  --color-light-secondary: #685B48;
+  --color-light-on-secondary: #FFFFFF;
+  --color-light-secondary-container: #E9E2D6;
+  --color-light-on-secondary-container: #252525;
+  --color-light-tertiary: #2C5170;
+  --color-light-on-tertiary: #FFFFFF;
+  --color-light-tertiary-container: #DCE8F2;
+  --color-light-on-tertiary-container: #142B3E;
+  --color-light-error: #B42318;
+  --color-light-on-error: #FFFFFF;
+  --color-light-error-container: #FCEAE8;
+  --color-light-on-error-container: #7A1A12;
+
+  --color-light-background: #F7F4EE;
+  --color-light-on-background: #252525;
+  --color-light-surface: #F7F4EE;
+  --color-light-surface-dim: #E9E2D6;
+  --color-light-surface-bright: #FFFFFF;
+  --color-light-surface-container-lowest: #FFFFFF;
+  --color-light-surface-container-low: #F4EFE6;
+  --color-light-surface-container: #E9E2D6;
+  --color-light-surface-container-high: #E2D9CA;
+  --color-light-surface-container-highest: #D9CEBC;
+  --color-light-on-surface: #252525;
+  --color-light-surface-variant: #E9E2D6;
+  --color-light-on-surface-variant: #57524A;
+  --color-light-outline: #857D71;
+  --color-light-outline-variant: #DCD4C6;
+  --color-light-inverse-surface: #252525;
+  --color-light-inverse-on-surface: #F7F4EE;
+  --color-light-inverse-primary: #D4B987;
+
+  /* Dark Surface System (Charcoal-grounded) */
+  --color-dark-primary: #CBB07E;
+  --color-dark-on-primary: #252525;
+  --color-dark-primary-container: #8A6F3E;
+  --color-dark-on-primary-container: #F7F4EE;
+  --color-dark-secondary: #D4C8B6;
+  --color-dark-on-secondary: #252525;
+  --color-dark-secondary-container: #3D3830;
+  --color-dark-on-secondary-container: #F7F4EE;
+  --color-dark-tertiary: #9EC5E5;
+  --color-dark-on-tertiary: #11293D;
+  --color-dark-tertiary-container: #1F405C;
+  --color-dark-on-tertiary-container: #DCE8F2;
+  --color-dark-error: #F5A39B;
+  --color-dark-on-error: #5B120B;
+  --color-dark-error-container: #7A1A12;
+  --color-dark-on-error-container: #FCEAE8;
+
+  --color-dark-background: #1A1815;
+  --color-dark-on-background: #F4EFE6;
+  --color-dark-surface: #1A1815;
+  --color-dark-surface-dim: #141210;
+  --color-dark-surface-bright: #322E29;
+  --color-dark-surface-container-lowest: #12100E;
+  --color-dark-surface-container-low: #211E1A;
+  --color-dark-surface-container: #282520;
+  --color-dark-surface-container-high: #312D27;
+  --color-dark-surface-container-highest: #3B3730;
+  --color-dark-on-surface: #F4EFE6;
+  --color-dark-surface-variant: #464037;
+  --color-dark-on-surface-variant: #CFC6B8;
+  --color-dark-outline: #9A9081;
+  --color-dark-outline-variant: #464037;
+  --color-dark-inverse-surface: #F4EFE6;
+  --color-dark-inverse-on-surface: #252525;
+  --color-dark-inverse-primary: #8A6F3E;
+
+  /* Typography */
+  --font-display: "Playfair Display", Georgia, serif;
+  --font-headline: "Playfair Display", Georgia, serif;
+  --font-title: "DM Sans", system-ui, sans-serif;
+  --font-body: "DM Sans", system-ui, sans-serif;
+  --font-label: "DM Sans", system-ui, sans-serif;
+  --font-mono: "Red Hat Mono", ui-monospace, monospace;
+}
+
+@layer base {
+  body {
+    background-color: var(--color-light-surface);
+    color: var(--color-light-on-surface);
+    font-family: var(--font-body);
+  }
+
+  .dark body {
+    background-color: var(--color-dark-surface);
+    color: var(--color-dark-on-surface);
+  }
+}
+
+.material-symbols-outlined {
+  display: inline-block;
+  width: 1em;
+  height: 1em;
+  line-height: 1 !important;
+  box-sizing: content-box;
+  overflow: hidden;
+  white-space: nowrap;
+  direction: ltr;
+  vertical-align: middle;
+}
+
+.text-display-lg {
+  font-size: clamp(2.125rem, 4.2vw, 3.5rem);
+  line-height: 1.12;
+  letter-spacing: -0.02em;
+  font-weight: 700;
+}
+
+.text-headline-lg {
+  font-size: clamp(1.75rem, 2.6vw, 2.375rem);
+  line-height: 1.2;
+  letter-spacing: -0.015em;
+  font-weight: 700;
+}
+
+.text-headline-md {
+  font-size: 1.75rem;
+  line-height: 2.25rem;
+  font-weight: 700;
+}
+
+.text-headline-sm {
+  font-size: 1.25rem;
+  line-height: 1.75rem;
+  font-weight: 600;
+}
+
+.text-title-lg {
+  font-size: 1.125rem;
+  line-height: 1.625rem;
+  font-weight: 600;
+}
+
+.text-title-md {
+  font-size: 1rem;
+  line-height: 1.5rem;
+  font-weight: 600;
+}
+
+.text-body-lg {
+  font-size: 1.0625rem;
+  line-height: 1.6;
+  font-weight: 400;
+}
+
+.text-body-md {
+  font-size: 0.9375rem;
+  line-height: 1.5;
+  font-weight: 400;
+}
+
+.text-body-sm {
+  font-size: 0.8125rem;
+  line-height: 1.35;
+  font-weight: 400;
+}
+
+.text-label-lg {
+  font-size: 0.875rem;
+  line-height: 1.25rem;
+  letter-spacing: 0.01em;
+  font-weight: 600;
+}
+
+.text-label-md {
+  font-size: 0.75rem;
+  line-height: 1rem;
+  letter-spacing: 0.02em;
+  font-weight: 600;
+}
+
+.text-label-sm {
+  font-size: 0.6875rem;
+  line-height: 1rem;
+  letter-spacing: 0.02em;
+  font-weight: 500;
+}
+
+.text-mono-md {
+  font-size: 0.8125rem;
+  line-height: 1.125rem;
+  font-weight: 500;
+}

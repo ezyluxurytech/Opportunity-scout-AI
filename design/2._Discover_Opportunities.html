@@ -1,0 +1,367 @@
+<!DOCTYPE html><html lang="en"><head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>2. Discover Opportunities — OpportunityScout AI</title>
+  <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+  <script id="tailwind-config" data-stitch-original-src="f59e0fd34de04bda===../../tailwind.config.js">/** @type {import('tailwindcss').Config} */
+globalThis.tailwind = globalThis.tailwind || {};
+globalThis.tailwind.config = {
+  darkMode: 'class',
+  theme: {
+    extend: {
+      colors: {
+        'gold-accent': '#C29346',
+        'on-gold-accent': '#1F1B16',
+        'sidebar': '#231F1B',
+        'on-sidebar': '#F9EFE6',
+        'sidebar-muted': '#B2AAA2',
+        'success': '#2E7D32',
+        'on-success': '#FFFFFF',
+        'success-container': '#E8F5E9',
+        'on-success-container': '#1B5E20',
+        'warning': '#B45309',
+        'on-warning': '#FFFFFF',
+        'warning-container': '#FEF3C7',
+        'on-warning-container': '#78350F',
+        'light-primary': '#6F4B07',
+        'light-on-primary': '#FFFFFF',
+        'light-primary-container': '#8A6320',
+        'light-on-primary-container': '#FFE8CB',
+        'light-secondary': '#6F5B3D',
+        'light-on-secondary': '#FFFFFF',
+        'light-secondary-container': '#FBDEB8',
+        'light-on-secondary-container': '#442C00',
+        'light-tertiary': '#28557D',
+        'light-on-tertiary': '#FFFFFF',
+        'light-tertiary-container': '#D0E4FF',
+        'light-on-tertiary-container': '#001D34',
+        'light-error': '#BA1A1A',
+        'light-on-error': '#FFFFFF',
+        'light-error-container': '#FFDAD6',
+        'light-on-error-container': '#93000A',
+        'light-background': '#FFF8F3',
+        'light-on-background': '#1F1B16',
+        'light-surface': '#FFF8F3',
+        'light-surface-dim': '#E2D8D0',
+        'light-surface-bright': '#FFF8F3',
+        'light-surface-container-lowest': '#FFFFFF',
+        'light-surface-container-low': '#FCF2E9',
+        'light-surface-container': '#F6ECE3',
+        'light-surface-container-high': '#F0E7DE',
+        'light-surface-container-highest': '#EAE1D8',
+        'light-on-surface': '#1F1B16',
+        'light-surface-variant': '#EFE0CF',
+        'light-on-surface-variant': '#4F4538',
+        'light-outline': '#817567',
+        'light-outline-variant': '#D3C4B3',
+        'light-inverse-surface': '#34302A',
+        'light-inverse-on-surface': '#F9EFE6',
+        'light-inverse-primary': '#F0BE72',
+        'dark-primary': '#F0BE72',
+        'dark-on-primary': '#442C00',
+        'dark-primary-container': '#8A6320',
+        'dark-on-primary-container': '#FFE8CB',
+        'dark-secondary': '#DDC29E',
+        'dark-on-secondary': '#3E2E14',
+        'dark-secondary-container': '#59462A',
+        'dark-on-secondary-container': '#FBDEB8',
+        'dark-tertiary': '#A1CAF9',
+        'dark-on-tertiary': '#003256',
+        'dark-tertiary-container': '#1B4971',
+        'dark-on-tertiary-container': '#D0E4FF',
+        'dark-error': '#FFB4AB',
+        'dark-on-error': '#690005',
+        'dark-error-container': '#93000A',
+        'dark-on-error-container': '#FFDAD6',
+        'dark-background': '#17130E',
+        'dark-on-background': '#EAE1D8',
+        'dark-surface': '#17130E',
+        'dark-surface-dim': '#17130E',
+        'dark-surface-bright': '#3D3832',
+        'dark-surface-container-lowest': '#110E09',
+        'dark-surface-container-low': '#1F1B16',
+        'dark-surface-container': '#231F19',
+        'dark-surface-container-high': '#2E2923',
+        'dark-surface-container-highest': '#39342E',
+        'dark-on-surface': '#EAE1D8',
+        'dark-surface-variant': '#4F4538',
+        'dark-on-surface-variant': '#D3C4B3',
+        'dark-outline': '#9B8F7F',
+        'dark-outline-variant': '#4F4538',
+        'dark-inverse-surface': '#EAE1D8',
+        'dark-inverse-on-surface': '#34302A',
+        'dark-inverse-primary': '#7D5714',
+      },
+      borderRadius: {
+        'sm': '4px',
+        'DEFAULT': '8px',
+        'md': '12px',
+        'lg': '16px',
+        'xl': '24px',
+        'full': '9999px',
+      },
+      spacing: {
+        'gutter-xs': '4px',
+        'gutter-sm': '8px',
+        'gutter-md': '16px',
+        'gutter-lg': '24px',
+        'gutter-xl': '32px',
+        'section': '48px',
+        'page-margin': '32px',
+      },
+      fontFamily: {
+        'display': ['"Playfair"', 'sans-serif'],
+        'headline': ['"Playfair"', 'sans-serif'],
+        'title': ['"Instrument Sans"', 'sans-serif'],
+        'body': ['"Instrument Sans"', 'sans-serif'],
+        'label': ['"Instrument Sans"', 'sans-serif'],
+        'mono': ['"Red Hat Mono"', 'monospace'],
+      },
+      fontSize: {
+        'display-lg': ['48px', { lineHeight: '56px', letterSpacing: '-0.5px', fontWeight: '700' }],
+        'display-lg-mobile': ['32px', { lineHeight: '40px', letterSpacing: '-0.25px', fontWeight: '700' }],
+        'headline-lg': ['36px', { lineHeight: '44px', letterSpacing: '-0.25px', fontWeight: '700' }],
+        'headline-lg-mobile': ['28px', { lineHeight: '36px', letterSpacing: '-0.25px', fontWeight: '700' }],
+        'headline-md': ['28px', { lineHeight: '36px', letterSpacing: '0px', fontWeight: '700' }],
+        'headline-sm': ['20px', { lineHeight: '28px', letterSpacing: '0px', fontWeight: '600' }],
+        'title-lg': ['18px', { lineHeight: '26px', letterSpacing: '0px', fontWeight: '600' }],
+        'title-md': ['16px', { lineHeight: '24px', letterSpacing: '0px', fontWeight: '600' }],
+        'body-lg': ['16px', { lineHeight: '24px', letterSpacing: '0px', fontWeight: '400' }],
+        'body-md': ['14px', { lineHeight: '20px', letterSpacing: '0px', fontWeight: '400' }],
+        'body-sm': ['12px', { lineHeight: '16px', letterSpacing: '0.1px', fontWeight: '400' }],
+        'label-lg': ['14px', { lineHeight: '20px', letterSpacing: '0.1px', fontWeight: '600' }],
+        'label-md': ['12px', { lineHeight: '16px', letterSpacing: '0.25px', fontWeight: '600' }],
+        'label-sm': ['11px', { lineHeight: '16px', letterSpacing: '0.25px', fontWeight: '500' }],
+        'mono-md': ['13px', { lineHeight: '18px', letterSpacing: '0px', fontWeight: '500' }],
+      },
+      transitionDuration: {
+        'state-change': '120ms',
+        'surface-enter': '220ms',
+        'surface-exit': '150ms',
+      },
+      transitionDelay: {
+        'state-change': '0ms',
+        'surface-enter': '0ms',
+        'surface-exit': '0ms',
+      },
+      transitionTimingFunction: {
+        'state-change': 'ease-out',
+        'surface-enter': 'cubic-bezier(0.2, 0, 0, 1)',
+        'surface-exit': 'cubic-bezier(0.3, 0, 1, 1)',
+      },
+    },
+  },
+};
+if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
+</script>
+  <link href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400;500;600;700&amp;family=Playfair:wght@600;700&amp;family=Red+Hat+Mono:wght@400;500&amp;display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=block" rel="stylesheet">
+  <style>.material-symbols-outlined { display: inline-block; width: 1em; height: 1em; line-height: 1 !important; box-sizing: content-box; overflow: hidden; white-space: nowrap; direction: ltr; vertical-align: middle; }</style>
+</head>
+<body class="bg-light-surface text-light-on-surface font-body">
+  <div class="min-h-screen flex flex-col justify-between">
+    <!-- Top Navigation -->
+    <header class="bg-light-surface-container-lowest border-b border-light-outline-variant sticky top-0 z-20">
+      <div class="max-w-7xl mx-auto px-8 py-4 flex items-center justify-between gap-6">
+        <a href="#" class="flex items-center gap-3">
+          <div class="w-9 h-9 rounded-full bg-light-primary flex items-center justify-center text-light-on-primary">
+            <span class="material-symbols-outlined text-[20px]" aria-hidden="true">explore</span>
+          </div>
+          <span class="font-headline text-title-lg text-light-on-surface" data-design-text-token="title-lg">OpportunityScout AI</span>
+        </a>
+
+        <nav aria-label="Primary" class="hidden lg:flex items-center gap-7">
+          <a href="#" class="font-body text-label-lg text-light-on-surface-variant hover:text-light-on-surface" data-design-text-token="label-lg">Home</a>
+          <a href="#" class="font-body text-label-lg text-light-primary border-b-2 border-light-primary pb-0.5" data-design-text-token="label-lg">Discover Opportunities</a>
+          <a href="#" class="font-body text-label-lg text-light-on-surface-variant hover:text-light-on-surface" data-design-text-token="label-lg">How It Works</a>
+          <a href="#" class="font-body text-label-lg text-light-on-surface-variant hover:text-light-on-surface" data-design-text-token="label-lg">About</a>
+        </nav>
+
+        <div class="flex items-center gap-2">
+          <button type="button" aria-label="Search" class="w-10 h-10 rounded-full hover:bg-light-surface-container-low flex items-center justify-center text-light-on-surface-variant">
+            <span class="material-symbols-outlined text-[20px]" aria-hidden="true">search</span>
+          </button>
+          <button type="button" aria-label="Notifications" class="w-10 h-10 rounded-full hover:bg-light-surface-container-low flex items-center justify-center text-light-on-surface-variant">
+            <span class="material-symbols-outlined text-[20px]" aria-hidden="true">notifications</span>
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <main class="flex-1 max-w-7xl w-full mx-auto px-8 py-10 flex flex-col gap-8">
+      <!-- Page Title -->
+      <div class="flex flex-col gap-2">
+        <h1 class="font-headline text-headline-lg text-light-on-surface" data-design-text-token="headline-lg">Discover Opportunities</h1>
+        <p class="font-body text-body-md text-light-on-surface-variant" data-design-text-token="body-md">
+          Browse verified businesses, innovative ideas, and vetted talent across emerging markets.
+        </p>
+      </div>
+
+      <!-- Search & Filter Bar -->
+      <section class="bg-light-surface-container-lowest border border-light-outline-variant rounded-md p-4 shadow-sm">
+        <div class="grid grid-cols-1 md:grid-cols-12 gap-3 items-center">
+          <div class="md:col-span-5 relative flex items-center">
+            <span class="material-symbols-outlined absolute left-3 text-light-outline text-[20px]" aria-hidden="true">search</span>
+            <input type="search" placeholder="Search opportunities..." aria-label="Search opportunities" class="w-full pl-10 pr-4 py-2.5 rounded bg-light-surface-container-low border border-light-outline-variant text-body-md text-light-on-surface placeholder:text-light-outline focus:border-light-primary focus:ring-1 focus:ring-light-primary outline-none">
+          </div>
+          <div class="md:col-span-2">
+            <select aria-label="All Categories" class="w-full px-3 py-2.5 rounded bg-light-surface-container-low border border-light-outline-variant text-body-md text-light-on-surface focus:border-light-primary focus:ring-1 focus:ring-light-primary">
+              <option>All Categories</option>
+              <option>Business</option>
+              <option>Ideas</option>
+              <option>Talent</option>
+            </select>
+          </div>
+          <div class="md:col-span-2">
+            <select aria-label="All Sectors" class="w-full px-3 py-2.5 rounded bg-light-surface-container-low border border-light-outline-variant text-body-md text-light-on-surface focus:border-light-primary focus:ring-1 focus:ring-light-primary">
+              <option>All Sectors</option>
+              <option>Clean Energy</option>
+              <option>Agriculture</option>
+              <option>Healthcare</option>
+            </select>
+          </div>
+          <div class="md:col-span-2">
+            <select aria-label="All Locations" class="w-full px-3 py-2.5 rounded bg-light-surface-container-low border border-light-outline-variant text-body-md text-light-on-surface focus:border-light-primary focus:ring-1 focus:ring-light-primary">
+              <option>All Locations</option>
+              <option>Lagos, Nigeria</option>
+              <option>Nairobi, Kenya</option>
+              <option>Cape Town, SA</option>
+            </select>
+          </div>
+          <div class="md:col-span-1">
+            <button data-component-id="button-primary" data-component-type="button" data-component-variant="primary" type="button" class="w-full py-2.5 px-4 rounded bg-light-primary text-light-on-primary hover:bg-light-primary-container transition-colors duration-state-change">
+              <span class="font-body text-label-lg" data-design-text-token="label-lg">Search</span>
+            </button>
+          </div>
+        </div>
+      </section>
+
+      <!-- Category Tabs -->
+      <div data-component-id="tabs-horizontal" data-component-type="tabs" data-component-variant="horizontal">
+        <div role="tablist" aria-label="Opportunity categories" class="flex items-center gap-8 border-b border-light-outline-variant">
+          <button role="tab" aria-selected="true" class="pb-3 border-b-2 border-light-primary text-light-on-surface font-body text-label-lg">
+            <span data-design-text-token="label-lg">Business</span>
+          </button>
+          <button role="tab" aria-selected="false" class="pb-3 border-b-2 border-transparent text-light-on-surface-variant hover:text-light-on-surface font-body text-label-lg">
+            <span data-design-text-token="label-lg">Ideas</span>
+          </button>
+          <button role="tab" aria-selected="false" class="pb-3 border-b-2 border-transparent text-light-on-surface-variant hover:text-light-on-surface font-body text-label-lg">
+            <span data-design-text-token="label-lg">Talent</span>
+          </button>
+        </div>
+      </div>
+
+      <!-- 3-Column Opportunity Cards -->
+      <section class="grid grid-cols-1 md:grid-cols-3 gap-6 items-stretch">
+        <!-- Card 1: Solar Energy Solutions -->
+        <article data-component-id="card-action" data-component-type="card" data-component-variant="action" class="bg-light-surface-container-lowest border border-light-outline-variant rounded-md overflow-hidden shadow-sm flex flex-col justify-between h-full">
+          <div>
+            <img src="https://lh3.googleusercontent.com/aida/ALJJyrDo81uMLD2GLJAvvrfA6orgy7wejDdfzlIE3CSHWGJmRmqymu_pKwr0m6MfmrwJBX547Z9aMlY8nkRdFyFsaa5KDK2hE0Q1OEZE9X6yCkZByPem_ZrziCbSY-vaHJtUDArs5tH-EwKTUtjVbe-1HiJmrRmCdc87_Clv3t4cPcH396jYHRXmrRLuEicaZgoOHmZs6KkpUSSUKffOX_xygRexrCH4F7Wrd4C29eGvBzq0f3Fn5U2w" alt="Solar panel arrays in Lagos" class="w-full h-48 object-cover" data-stitch-original-src="6125159eef8d66cc===../../images/solar_energy.jpg">
+            <div class="p-5 flex flex-col gap-3">
+              <div class="flex items-center justify-between gap-2">
+                <h2 class="font-body text-title-lg text-light-on-surface" data-design-text-token="title-lg">Solar Energy Solutions</h2>
+              </div>
+              <div class="flex items-center gap-2">
+                <span data-component-id="badge-success" data-component-type="badge" data-component-variant="success" role="status" class="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-success-container text-on-success-container">
+                  <span class="material-symbols-outlined text-[14px]" aria-hidden="true">verified</span>
+                  <span class="font-body text-label-md" data-design-text-token="label-md">Verified</span>
+                </span>
+              </div>
+              <p class="font-body text-body-sm text-light-on-surface-variant flex items-center gap-1" data-design-text-token="body-sm">
+                <span class="material-symbols-outlined text-[16px] text-light-primary" aria-hidden="true">location_on</span>
+                Lagos, Nigeria
+              </p>
+              <p class="font-body text-body-md text-light-on-surface-variant" data-design-text-token="body-md">
+                Innovative solar solutions for African markets.
+              </p>
+            </div>
+          </div>
+          <footer class="px-5 pb-5 flex items-center gap-3">
+            <button type="button" class="flex-1 py-2.5 px-4 rounded bg-light-primary text-light-on-primary hover:bg-light-primary-container transition-colors duration-state-change">
+              <span class="font-body text-label-lg" data-design-text-token="label-lg">View Opportunity</span>
+            </button>
+            <button type="button" aria-label="Save Solar Energy Solutions" class="w-10 h-10 rounded border border-light-outline-variant bg-light-surface-container-lowest text-light-on-surface-variant hover:bg-light-surface-container-low flex items-center justify-center">
+              <span class="material-symbols-outlined text-[20px]" aria-hidden="true">bookmark_border</span>
+            </button>
+          </footer>
+        </article>
+
+        <!-- Card 2: AgriTech Innovation -->
+        <article data-component-id="card-action" data-component-type="card" data-component-variant="action" class="bg-light-surface-container-lowest border border-light-outline-variant rounded-md overflow-hidden shadow-sm flex flex-col justify-between h-full">
+          <div>
+            <img src="https://lh3.googleusercontent.com/aida/ALJJyrATmVT9hJU8kZT0xevfNMZJKesES3IzzOwxnZgRMQYOcLeZszrrBfDUaPbCdcRJhcotROkqoRX-E9LwOOfxL3otjN6DZkmeNbyv3fT3bNgwx3ojJ-GV2dmhi65PXscZ4FoMzK86d4Q1z1lSFxdCYhpyDIiGUNCRHHtewwVBmE8IG93Fvmjj1mUAck3qI62576386TiclGAk_DxjPa9KbxTnVzkxWWMXkYWvi717FEGnjN82yLovP6r2nKmuys4" alt="Modern greenhouse farming in Nairobi" class="w-full h-48 object-cover" data-stitch-original-src="15518820624399c7===../../images/agritech_greenhouse.jpg">
+            <div class="p-5 flex flex-col gap-3">
+              <h2 class="font-body text-title-lg text-light-on-surface" data-design-text-token="title-lg">AgriTech Innovation</h2>
+              <div class="flex items-center gap-2">
+                <span data-component-id="badge-success" data-component-type="badge" data-component-variant="success" role="status" class="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-success-container text-on-success-container">
+                  <span class="material-symbols-outlined text-[14px]" aria-hidden="true">verified</span>
+                  <span class="font-body text-label-md" data-design-text-token="label-md">Verified</span>
+                </span>
+              </div>
+              <p class="font-body text-body-sm text-light-on-surface-variant flex items-center gap-1" data-design-text-token="body-sm">
+                <span class="material-symbols-outlined text-[16px] text-light-primary" aria-hidden="true">location_on</span>
+                Nairobi, Kenya
+              </p>
+              <p class="font-body text-body-md text-light-on-surface-variant" data-design-text-token="body-md">
+                Smart farming solutions. Resilient futures.
+              </p>
+            </div>
+          </div>
+          <footer class="px-5 pb-5 flex items-center gap-3">
+            <button type="button" class="flex-1 py-2.5 px-4 rounded bg-light-primary text-light-on-primary hover:bg-light-primary-container transition-colors duration-state-change">
+              <span class="font-body text-label-lg" data-design-text-token="label-lg">View Opportunity</span>
+            </button>
+            <button type="button" aria-label="Save AgriTech Innovation" class="w-10 h-10 rounded border border-light-outline-variant bg-light-surface-container-lowest text-light-on-surface-variant hover:bg-light-surface-container-low flex items-center justify-center">
+              <span class="material-symbols-outlined text-[20px]" aria-hidden="true">bookmark_border</span>
+            </button>
+          </footer>
+        </article>
+
+        <!-- Card 3: HealthTech Platform -->
+        <article data-component-id="card-action" data-component-type="card" data-component-variant="action" class="bg-light-surface-container-lowest border border-light-outline-variant rounded-md overflow-hidden shadow-sm flex flex-col justify-between h-full">
+          <div>
+            <img src="https://lh3.googleusercontent.com/aida/ALJJyrBIb6zJP9whWkN0HQ3tcEAcoVgSHxlUNvFFuxGuefDVBXyxOWx46T6V1U5lt-wHActZvQ1rkKYPA1w1fzIsMqGtQF1Dxxw-KFyHp0RSdPlfmYnFJCacA3ZAf3k_S-JHCPGCmVcdcDpYrQCbFeoQyxFGO2XKqo7VXGBdyD8GyfoVQty-Yh5MB-QXnK0Zn6N-27WtoE97qTZxpd-Vq-C6UfZypLUyJh08eoKjMWNGukjABx48pVBP0oJiMruxLQ" alt="Healthcare specialist with digital tablet in Cape Town" class="w-full h-48 object-cover" data-stitch-original-src="62ea4d9f6a50fc8d===../../images/healthtech_platform.jpg">
+            <div class="p-5 flex flex-col gap-3">
+              <h2 class="font-body text-title-lg text-light-on-surface" data-design-text-token="title-lg">HealthTech Platform</h2>
+              <div class="flex items-center gap-2">
+                <span data-component-id="badge-success" data-component-type="badge" data-component-variant="success" role="status" class="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-success-container text-on-success-container">
+                  <span class="material-symbols-outlined text-[14px]" aria-hidden="true">verified</span>
+                  <span class="font-body text-label-md" data-design-text-token="label-md">Verified</span>
+                </span>
+              </div>
+              <p class="font-body text-body-sm text-light-on-surface-variant flex items-center gap-1" data-design-text-token="body-sm">
+                <span class="material-symbols-outlined text-[16px] text-light-primary" aria-hidden="true">location_on</span>
+                Cape Town, SA
+              </p>
+              <p class="font-body text-body-md text-light-on-surface-variant" data-design-text-token="body-md">
+                Digital health platform. Accessible care.
+              </p>
+            </div>
+          </div>
+          <footer class="px-5 pb-5 flex items-center gap-3">
+            <button type="button" class="flex-1 py-2.5 px-4 rounded bg-light-primary text-light-on-primary hover:bg-light-primary-container transition-colors duration-state-change">
+              <span class="font-body text-label-lg" data-design-text-token="label-lg">View Opportunity</span>
+            </button>
+            <button type="button" aria-label="Save HealthTech Platform" class="w-10 h-10 rounded border border-light-outline-variant bg-light-surface-container-lowest text-light-on-surface-variant hover:bg-light-surface-container-low flex items-center justify-center">
+              <span class="material-symbols-outlined text-[20px]" aria-hidden="true">bookmark_border</span>
+            </button>
+          </footer>
+        </article>
+      </section>
+    </main>
+
+    <!-- Brand Footer -->
+    <footer class="bg-sidebar text-on-sidebar mt-8">
+      <div class="max-w-7xl mx-auto px-8 py-6 flex flex-wrap items-center justify-between gap-6">
+        <span class="font-headline text-title-lg text-on-sidebar" data-design-text-token="title-lg">OpportunityScout AI</span>
+        <p class="font-headline text-body-lg italic text-sidebar-muted" data-design-text-token="body-lg">Unlock Opportunities. Build Connections. Create Impact.</p>
+        <button type="button" class="inline-flex items-center gap-2 px-5 py-2.5 rounded bg-gold-accent text-on-gold-accent">
+          <span class="font-body text-label-lg" data-design-text-token="label-lg">Get Started Today</span>
+          <span class="material-symbols-outlined text-[18px]" aria-hidden="true">arrow_forward</span>
+        </button>
+      </div>
+    </footer>
+  </div>
+
+
+</body></html>

@@ -1,0 +1,673 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+import React, { useEffect, useState } from 'react';
+import { Link, Route, Routes, useLocation } from 'react-router-dom';
+import {
+  DEFAULT_USER_PROFILES,
+  INITIAL_CONVERSATIONS,
+  INITIAL_INTEREST_REQUESTS,
+  INITIAL_OPPORTUNITIES,
+  INITIAL_USERS,
+} from './data/seed';
+import {
+  AIAnalysisData,
+  AccountRole,
+  Conversation,
+  InterestRequest,
+  Opportunity,
+  PlatformUser,
+  UserProfile,
+  VerificationStatus,
+} from './types';
+import { ROUTES } from './lib/constants';
+import { PublicLayout } from './components/PublicLayout';
+import { ProtectedRoute } from './components/ProtectedRoute';
+import { Button } from './components/ui/button';
+import { LandingPage } from './pages/LandingPage';
+import { DiscoverPage } from './pages/DiscoverPage';
+import { OpportunityDetailsPage } from './pages/OpportunityDetailsPage';
+import { AboutPage, HowItWorksPage, PricingPage } from './pages/MarketingPages';
+import {
+  ForgotPasswordPage,
+  LoginPage,
+  RegisterPage,
+  ResetPasswordPage,
+  VerifyEmailPage,
+} from './pages/AuthPages';
+import { OwnerDashboardPage } from './pages/OwnerDashboardPage';
+import { InvestorDashboardPage } from './pages/InvestorDashboardPage';
+import { AdminDashboardPage } from './pages/AdminDashboardPage';
+import { ScoutDashboardPage } from './pages/ScoutDashboardPage';
+import { AIAnalysisWorkspacePage } from './pages/AIAnalysisWorkspacePage';
+import { MessagesPage } from './pages/MessagesPage';
+import { SharedScreensPage } from './pages/SharedScreensPage';
+
+import {
+  getSupabaseBrowserClient,
+  initSupabaseBrowserClient,
+  isLiveSupabaseEnabled,
+} from './lib/supabase/client';
+import {
+  createLiveInterestRequest,
+  createLiveOpportunity,
+  decideLiveInterestRequest,
+  fetchLiveConversations,
+  fetchLiveInterestRequests,
+  fetchLiveOpportunities,
+  fetchLivePlatformUsers,
+  fetchLiveSavedOpportunityIds,
+  loadCurrentLiveAuthProfile,
+  sendLiveMessage,
+  signOutLiveUser,
+  toggleLivePlatformUserStatus,
+  toggleLiveSavedOpportunity,
+  updateLiveInvestorFocusSectors,
+  updateLiveOpportunityVerification,
+} from './services/supabaseData';
+
+const ScrollToTop: React.FC = () => {
+  const { pathname } = useLocation();
+  useEffect(() => {
+    window.scrollTo({ top: 0, behavior: 'auto' });
+  }, [pathname]);
+  return null;
+};
+
+export default function App() {
+  const [darkMode, setDarkMode] = useState(false);
+
+  // Authenticated session state (hydrated from Supabase Auth + public.profiles when live)
+  const [currentUserId, setCurrentUserId] = useState<string | null>(null);
+  const [currentRole, setCurrentRole] = useState<AccountRole | null>(null);
+  const [userProfiles, setUserProfiles] = useState<Record<AccountRole, UserProfile>>(DEFAULT_USER_PROFILES);
+
+  // Application data state (hydrates from Supabase PostgreSQL under RLS when configured)
+  const [opportunities, setOpportunities] = useState<Opportunity[]>(INITIAL_OPPORTUNITIES);
+  const [savedIds, setSavedIds] = useState<string[]>(['solar-energy-solutions']);
+  const [interestRequests, setInterestRequests] = useState<InterestRequest[]>(INITIAL_INTEREST_REQUESTS);
+  const [conversations, setConversations] = useState<Conversation[]>(INITIAL_CONVERSATIONS);
+  const [activeConversationId, setActiveConversationId] = useState<string>(INITIAL_CONVERSATIONS[0].id);
+  const [platformUsers, setPlatformUsers] = useState<PlatformUser[]>(INITIAL_USERS);
+
+  useEffect(() => {
+    const root = document.documentElement;
+    if (darkMode) {
+      root.classList.add('dark');
+    } else {
+      root.classList.remove('dark');
+    }
+  }, [darkMode]);
+
+  // Hydrate Supabase Auth session & RLS-scoped PostgreSQL data when configured
+  useEffect(() => {
+    let active = true;
+    let unsubscribe: (() => void) | null = null;
+
+    const syncLiveWorkspace = async () => {
+      const client = await initSupabaseBrowserClient();
+      if (!client || !active) return;
+
+      const refreshAllData = async () => {
+        try {
+          const liveProfile = await loadCurrentLiveAuthProfile(client);
+          if (!active) return;
+
+          if (liveProfile) {
+            setCurrentUserId(liveProfile.id);
+            setCurrentRole(liveProfile.role);
+            setUserProfiles((prev) => ({
+              ...prev,
+              [liveProfile.role]: liveProfile.profile,
+            }));
+          } else {
+            setCurrentUserId(null);
+            setCurrentRole(null);
+          }
+
+          const liveOpps = await fetchLiveOpportunities(client);
+          if (!active) return;
+          if (liveOpps.length > 0) {
+            setOpportunities(liveOpps);
+          }
+
+          if (liveProfile) {
+            const [liveSaved, liveInterests, liveConvs] = await Promise.all([
+              fetchLiveSavedOpportunityIds(client, liveProfile.id),
+              fetchLiveInterestRequests(client, liveOpps.length > 0 ? liveOpps : INITIAL_OPPORTUNITIES),
+              fetchLiveConversations(
+                client,
+                liveProfile.id,
+                liveOpps.length > 0 ? liveOpps : INITIAL_OPPORTUNITIES
+              ),
+            ]);
+
+            if (!active) return;
+            setSavedIds(liveSaved);
+            setInterestRequests(liveInterests);
+            setConversations(liveConvs);
+            if (liveConvs.length > 0) {
+              setActiveConversationId(liveConvs[0].id);
+            }
+
+            if (liveProfile.role === 'admin') {
+              const liveUsers = await fetchLivePlatformUsers(client);
+              if (active && liveUsers.length > 0) {
+                setPlatformUsers(liveUsers);
+              }
+            }
+          }
+        } catch (err) {
+          console.error('Supabase sync error:', err instanceof Error ? err.message : 'Unknown error');
+        }
+      };
+
+      await refreshAllData();
+
+      const { data: authSub } = client.auth.onAuthStateChange(() => {
+        void refreshAllData();
+      });
+      unsubscribe = () => authSub.subscription.unsubscribe();
+    };
+
+    void syncLiveWorkspace();
+
+    return () => {
+      active = false;
+      if (unsubscribe) unsubscribe();
+    };
+  }, []);
+
+  const activeUser: UserProfile = currentRole ? userProfiles[currentRole] : userProfiles.investor;
+
+  const handleToggleSave = (oppId: string) => {
+    const currentlySaved = savedIds.includes(oppId);
+    setSavedIds((prev) =>
+      currentlySaved ? prev.filter((id) => id !== oppId) : [...prev, oppId]
+    );
+    const client = getSupabaseBrowserClient();
+    if (client && currentUserId) {
+      void toggleLiveSavedOpportunity(client, currentUserId, oppId, currentlySaved);
+    }
+  };
+
+  const handleAuthSuccess = (role: AccountRole, details?: { name?: string; email?: string }) => {
+    setCurrentRole(role);
+    if (details?.name || details?.email) {
+      setUserProfiles((prev) => ({
+        ...prev,
+        [role]: {
+          ...prev[role],
+          name: details.name || prev[role].name,
+          email: details.email || prev[role].email,
+        },
+      }));
+    }
+  };
+
+  const handleSwitchRole = (nextRole: AccountRole) => {
+    // In live Supabase mode, non-admin users cannot escalate or spoof workspace roles client-side
+    if (isLiveSupabaseEnabled() && currentRole !== 'admin') {
+      return;
+    }
+    setCurrentRole(nextRole);
+  };
+
+  const handleLogout = () => {
+    setCurrentUserId(null);
+    setCurrentRole(null);
+    if (isLiveSupabaseEnabled()) {
+      void signOutLiveUser();
+    }
+  };
+
+  const handleExpressInterest = (oppId: string, ticketSize: string, message: string) => {
+    const opp = opportunities.find((o) => o.id === oppId);
+    if (!opp) return;
+
+    const client = getSupabaseBrowserClient();
+    if (client && currentUserId) {
+      void createLiveInterestRequest(client, currentUserId, oppId, ticketSize, message).catch(
+        (err) => console.error('Interest request error:', err instanceof Error ? err.message : err)
+      );
+    }
+
+    const newReq: InterestRequest = {
+      id: `int-${Date.now()}`,
+      opportunityId: opp.id,
+      opportunityTitle: opp.title,
+      investorName: userProfiles.investor.name,
+      investorOrg: userProfiles.investor.organization,
+      ownerName: opp.ownerName,
+      message,
+      ticketSize,
+      status: 'Pending',
+      createdAt: 'Just now',
+    };
+    setInterestRequests((prev) => [newReq, ...prev]);
+
+    if (!isLiveSupabaseEnabled()) {
+      const existingConv = conversations.find((c) => c.opportunityId === opp.id);
+      if (!existingConv) {
+        const newConv: Conversation = {
+          id: `conv-${Date.now()}`,
+          partnerName: opp.ownerName,
+          partnerAvatar: opp.ownerAvatar,
+          online: true,
+          lastSeen: 'Online',
+          opportunityId: opp.id,
+          opportunityTitle: opp.title,
+          opportunityImage: opp.image,
+          messages: [
+            {
+              id: `msg-${Date.now()}`,
+              sender: 'me',
+              senderName: userProfiles.investor.name,
+              text: `Expressed interest (${ticketSize}): ${message}`,
+              timestamp: 'Just now',
+            },
+          ],
+        };
+        setConversations((prev) => [newConv, ...prev]);
+        setActiveConversationId(newConv.id);
+      }
+    }
+  };
+
+  const handleUpdateInterestStatus = (reqId: string, status: 'Accepted' | 'Declined') => {
+    setInterestRequests((prev) =>
+      prev.map((r) => (r.id === reqId ? { ...r, status } : r))
+    );
+    const client = getSupabaseBrowserClient();
+    if (client && currentUserId) {
+      void decideLiveInterestRequest(client, reqId, status).catch((err) =>
+        console.error('Decision error:', err instanceof Error ? err.message : err)
+      );
+    }
+  };
+
+  const handleAddOpportunity = (newOpp: Opportunity) => {
+    const client = getSupabaseBrowserClient();
+    if (client && currentUserId) {
+      void createLiveOpportunity(client, currentUserId, newOpp)
+        .then((savedOpp) => {
+          setOpportunities((prev) => [savedOpp, ...prev]);
+        })
+        .catch((err) => {
+          console.error('Create opportunity error:', err instanceof Error ? err.message : err);
+        });
+      return;
+    }
+    setOpportunities((prev) => [newOpp, ...prev]);
+  };
+
+  const handleUpdateAnalysis = (oppId: string, analysis: AIAnalysisData) => {
+    setOpportunities((prev) =>
+      prev.map((o) => (o.id === oppId ? { ...o, aiAnalysis: analysis } : o))
+    );
+  };
+
+  const handleUpdateOpportunity = (oppId: string, updates: Partial<Opportunity>) => {
+    setOpportunities((prev) =>
+      prev.map((o) => (o.id === oppId ? { ...o, ...updates } : o))
+    );
+  };
+
+  const handleUpdateVerification = (oppId: string, status: VerificationStatus) => {
+    setOpportunities((prev) =>
+      prev.map((o) => (o.id === oppId ? { ...o, verification: status } : o))
+    );
+    const client = getSupabaseBrowserClient();
+    if (client && currentUserId && currentRole === 'admin') {
+      void updateLiveOpportunityVerification(client, currentUserId, oppId, status).catch((err) =>
+        console.error('Verification error:', err instanceof Error ? err.message : err)
+      );
+    }
+  };
+
+  const handleToggleUserStatus = (userId: string) => {
+    const target = platformUsers.find((u) => u.id === userId);
+    setPlatformUsers((prev) =>
+      prev.map((u) =>
+        u.id === userId
+          ? { ...u, status: u.status === 'Active' ? 'Suspended' : 'Active' }
+          : u
+      )
+    );
+    const client = getSupabaseBrowserClient();
+    if (client && currentUserId && currentRole === 'admin' && target) {
+      void toggleLivePlatformUserStatus(client, currentUserId, userId, target.status).catch((err) =>
+        console.error('User status update error:', err instanceof Error ? err.message : err)
+      );
+    }
+  };
+
+  const handleSendMessage = (conversationId: string, text: string, attachment?: string) => {
+    const time = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    setConversations((prev) =>
+      prev.map((c) =>
+        c.id === conversationId
+          ? {
+              ...c,
+              messages: [
+                ...c.messages,
+                {
+                  id: `msg-${Date.now()}`,
+                  sender: 'me',
+                  senderName: activeUser.name,
+                  text,
+                  timestamp: time,
+                  attachment,
+                },
+              ],
+            }
+          : c
+      )
+    );
+    const client = getSupabaseBrowserClient();
+    if (client && currentUserId) {
+      void sendLiveMessage(client, conversationId, currentUserId, text).catch((err) =>
+        console.error('Send message error:', err instanceof Error ? err.message : err)
+      );
+    }
+  };
+
+  const handleCreateConversation = (opp: Opportunity) => {
+    const existing = conversations.find((c) => c.opportunityId === opp.id);
+    if (existing) {
+      setActiveConversationId(existing.id);
+      return;
+    }
+    const newConv: Conversation = {
+      id: `conv-${Date.now()}`,
+      partnerName: opp.ownerName,
+      partnerAvatar: opp.ownerAvatar,
+      online: true,
+      lastSeen: 'Online',
+      opportunityId: opp.id,
+      opportunityTitle: opp.title,
+      opportunityImage: opp.image,
+      messages: [
+        {
+          id: `msg-${Date.now()}`,
+          sender: 'them',
+          senderName: opp.ownerName,
+          text: `Welcome! Feel free to ask any questions regarding ${opp.title}.`,
+          timestamp: 'Just now',
+        },
+      ],
+    };
+    setConversations((prev) => [newConv, ...prev]);
+    setActiveConversationId(newConv.id);
+  };
+
+  const handleUpdatePreferences = (sectors: string[]) => {
+    setUserProfiles((prev) => ({
+      ...prev,
+      investor: { ...prev.investor, focusSectors: sectors },
+    }));
+    const client = getSupabaseBrowserClient();
+    if (client && currentUserId) {
+      void updateLiveInvestorFocusSectors(client, currentUserId, sectors).catch((err) =>
+        console.error('Preferences update error:', err instanceof Error ? err.message : err)
+      );
+    }
+  };
+
+  const handleSelectPlan = (plan: UserProfile['plan']) => {
+    // Live subscription tiers are updated only via server-side payment webhook verification
+    if (isLiveSupabaseEnabled()) {
+      return;
+    }
+    const roleKey = currentRole ?? 'investor';
+    setUserProfiles((prev) => ({
+      ...prev,
+      [roleKey]: { ...prev[roleKey], plan },
+    }));
+  };
+
+  return (
+    <>
+      <ScrollToTop />
+      <Routes>
+        {/* PUBLIC ROUTES */}
+        <Route
+          path={ROUTES.home}
+          element={
+            <PublicLayout currentRole={currentRole}>
+              <LandingPage />
+            </PublicLayout>
+          }
+        />
+
+        <Route
+          path={ROUTES.discover}
+          element={
+            <PublicLayout currentRole={currentRole}>
+              <DiscoverPage
+                opportunities={opportunities}
+                savedIds={savedIds}
+                onToggleSave={handleToggleSave}
+              />
+            </PublicLayout>
+          }
+        />
+
+        <Route
+          path="/opportunities/:id"
+          element={
+            <OpportunityDetailsPage
+              opportunities={opportunities}
+              savedIds={savedIds}
+              onToggleSave={handleToggleSave}
+              onExpressInterest={handleExpressInterest}
+            />
+          }
+        />
+
+        <Route
+          path={ROUTES.howItWorks}
+          element={
+            <PublicLayout currentRole={currentRole}>
+              <HowItWorksPage />
+            </PublicLayout>
+          }
+        />
+
+        <Route
+          path={ROUTES.about}
+          element={
+            <PublicLayout currentRole={currentRole}>
+              <AboutPage />
+            </PublicLayout>
+          }
+        />
+
+        <Route
+          path={ROUTES.pricing}
+          element={
+            <PublicLayout currentRole={currentRole}>
+              <PricingPage
+                currentPlan={activeUser.plan}
+                onSelectPlan={handleSelectPlan}
+              />
+            </PublicLayout>
+          }
+        />
+
+        {/* AUTHENTICATION SUITE */}
+        <Route
+          path={ROUTES.login}
+          element={
+            <LoginPage currentRole={currentRole} onAuthSuccess={handleAuthSuccess} />
+          }
+        />
+        <Route
+          path={ROUTES.register}
+          element={<RegisterPage currentRole={currentRole} />}
+        />
+        <Route
+          path={ROUTES.forgotPassword}
+          element={<ForgotPasswordPage currentRole={currentRole} />}
+        />
+        <Route
+          path={ROUTES.resetPassword}
+          element={<ResetPasswordPage currentRole={currentRole} />}
+        />
+        <Route
+          path={ROUTES.verifyEmail}
+          element={<VerifyEmailPage currentRole={currentRole} />}
+        />
+
+        {/* PUBLIC UTILITY & AI PREVIEW WORKSPACE */}
+        <Route
+          path={ROUTES.aiAnalysis}
+          element={
+            <AIAnalysisWorkspacePage
+              opportunities={opportunities}
+              onUpdateAnalysis={handleUpdateAnalysis}
+              onUpdateOpportunity={handleUpdateOpportunity}
+            />
+          }
+        />
+
+        <Route
+          path={ROUTES.shared}
+          element={
+            <SharedScreensPage
+              darkMode={darkMode}
+              onToggleDarkMode={() => setDarkMode((prev) => !prev)}
+            />
+          }
+        />
+
+        {/* PROTECTED WORKSPACE ROUTES (Never publicly exposed) */}
+        <Route
+          path={ROUTES.owner}
+          element={
+            <ProtectedRoute currentRole={currentRole} allowedRoles={['owner', 'admin']}>
+              <OwnerDashboardPage
+                user={userProfiles.owner}
+                opportunities={opportunities}
+                interestRequests={interestRequests}
+                connectionsCount={conversations.length}
+                darkMode={darkMode}
+                onToggleDarkMode={() => setDarkMode((prev) => !prev)}
+                onAddOpportunity={handleAddOpportunity}
+                onUpdateInterestStatus={handleUpdateInterestStatus}
+                onSwitchRole={handleSwitchRole}
+                onLogout={handleLogout}
+              />
+            </ProtectedRoute>
+          }
+        />
+
+        <Route
+          path={ROUTES.investor}
+          element={
+            <ProtectedRoute currentRole={currentRole} allowedRoles={['investor', 'admin']}>
+              <InvestorDashboardPage
+                user={userProfiles.investor}
+                opportunities={opportunities}
+                savedIds={savedIds}
+                interestRequests={interestRequests}
+                darkMode={darkMode}
+                onToggleDarkMode={() => setDarkMode((prev) => !prev)}
+                onUpdatePreferences={handleUpdatePreferences}
+                onToggleSave={handleToggleSave}
+                onSwitchRole={handleSwitchRole}
+                onLogout={handleLogout}
+              />
+            </ProtectedRoute>
+          }
+        />
+
+        <Route
+          path={ROUTES.scout}
+          element={
+            <ProtectedRoute currentRole={currentRole} allowedRoles={['scout', 'admin']}>
+              <ScoutDashboardPage
+                user={userProfiles.scout}
+                opportunities={opportunities}
+                darkMode={darkMode}
+                onToggleDarkMode={() => setDarkMode((prev) => !prev)}
+                onSwitchRole={handleSwitchRole}
+                onLogout={handleLogout}
+              />
+            </ProtectedRoute>
+          }
+        />
+
+        <Route
+          path={ROUTES.admin}
+          element={
+            <ProtectedRoute currentRole={currentRole} allowedRoles={['admin']}>
+              <AdminDashboardPage
+                user={userProfiles.admin}
+                opportunities={opportunities}
+                platformUsers={platformUsers}
+                darkMode={darkMode}
+                onToggleDarkMode={() => setDarkMode((prev) => !prev)}
+                onUpdateVerification={handleUpdateVerification}
+                onToggleUserStatus={handleToggleUserStatus}
+                onSwitchRole={handleSwitchRole}
+                onLogout={handleLogout}
+              />
+            </ProtectedRoute>
+          }
+        />
+
+        <Route
+          path={ROUTES.messages}
+          element={
+            <ProtectedRoute currentRole={currentRole}>
+              <MessagesPage
+                currentRole={currentRole}
+                conversations={conversations}
+                activeConversationId={activeConversationId}
+                onSelectConversation={setActiveConversationId}
+                onSendMessage={handleSendMessage}
+                opportunities={opportunities}
+                onCreateConversation={handleCreateConversation}
+              />
+            </ProtectedRoute>
+          }
+        />
+
+        {/* FALLBACK 404 ROUTE */}
+        <Route
+          path="*"
+          element={
+            <PublicLayout currentRole={currentRole}>
+              <main className="flex-1 flex items-center justify-center px-6 py-20">
+                <section className="max-w-lg w-full bg-white dark:bg-dark-surface-container border border-light-outline-variant rounded-lg p-10 text-center flex flex-col items-center gap-4 shadow-sm">
+                  <p className="font-headline text-display-lg text-gold-accent tabular-nums">404</p>
+                  <h1 className="font-headline text-headline-sm text-charcoal dark:text-dark-on-surface">
+                    Page Not Found
+                  </h1>
+                  <p className="font-body text-body-md text-light-on-surface-variant">
+                    The page you requested could not be found on OpportunityScout AI.
+                  </p>
+                  <div className="flex flex-wrap justify-center gap-3 pt-2">
+                    <Link to={ROUTES.home}>
+                      <Button variant="primary" size="md">
+                        Return Home
+                      </Button>
+                    </Link>
+                    <Link to={ROUTES.discover}>
+                      <Button variant="outline" size="md">
+                        Explore Opportunities
+                      </Button>
+                    </Link>
+                  </div>
+                </section>
+              </main>
+            </PublicLayout>
+          }
+        />
+      </Routes>
+    </>
+  );
+}

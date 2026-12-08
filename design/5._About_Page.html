@@ -1,0 +1,216 @@
+<!DOCTYPE html><html lang="en"><head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>5. About Page — OpportunityScout AI</title>
+  <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+  <script id="tailwind-config" data-stitch-original-src="f59e0fd34de04bda===../../tailwind.config.js">/** @type {import('tailwindcss').Config} */
+globalThis.tailwind = globalThis.tailwind || {};
+globalThis.tailwind.config = {
+  darkMode: 'class',
+  theme: {
+    extend: {
+      colors: {
+        'gold-accent': '#C29346',
+        'on-gold-accent': '#1F1B16',
+        'sidebar': '#231F1B',
+        'on-sidebar': '#F9EFE6',
+        'sidebar-muted': '#B2AAA2',
+        'success': '#2E7D32',
+        'on-success': '#FFFFFF',
+        'success-container': '#E8F5E9',
+        'on-success-container': '#1B5E20',
+        'warning': '#B45309',
+        'on-warning': '#FFFFFF',
+        'warning-container': '#FEF3C7',
+        'on-warning-container': '#78350F',
+        'light-primary': '#6F4B07',
+        'light-on-primary': '#FFFFFF',
+        'light-primary-container': '#8A6320',
+        'light-on-primary-container': '#FFE8CB',
+        'light-secondary': '#6F5B3D',
+        'light-on-secondary': '#FFFFFF',
+        'light-secondary-container': '#FBDEB8',
+        'light-on-secondary-container': '#442C00',
+        'light-tertiary': '#28557D',
+        'light-on-tertiary': '#FFFFFF',
+        'light-tertiary-container': '#D0E4FF',
+        'light-on-tertiary-container': '#001D34',
+        'light-error': '#BA1A1A',
+        'light-on-error': '#FFFFFF',
+        'light-error-container': '#FFDAD6',
+        'light-on-error-container': '#93000A',
+        'light-background': '#FFF8F3',
+        'light-on-background': '#1F1B16',
+        'light-surface': '#FFF8F3',
+        'light-surface-dim': '#E2D8D0',
+        'light-surface-bright': '#FFF8F3',
+        'light-surface-container-lowest': '#FFFFFF',
+        'light-surface-container-low': '#FCF2E9',
+        'light-surface-container': '#F6ECE3',
+        'light-surface-container-high': '#F0E7DE',
+        'light-surface-container-highest': '#EAE1D8',
+        'light-on-surface': '#1F1B16',
+        'light-surface-variant': '#EFE0CF',
+        'light-on-surface-variant': '#4F4538',
+        'light-outline': '#817567',
+        'light-outline-variant': '#D3C4B3',
+        'light-inverse-surface': '#34302A',
+        'light-inverse-on-surface': '#F9EFE6',
+        'light-inverse-primary': '#F0BE72',
+        'dark-primary': '#F0BE72',
+        'dark-on-primary': '#442C00',
+        'dark-primary-container': '#8A6320',
+        'dark-on-primary-container': '#FFE8CB',
+        'dark-secondary': '#DDC29E',
+        'dark-on-secondary': '#3E2E14',
+        'dark-secondary-container': '#59462A',
+        'dark-on-secondary-container': '#FBDEB8',
+        'dark-tertiary': '#A1CAF9',
+        'dark-on-tertiary': '#003256',
+        'dark-tertiary-container': '#1B4971',
+        'dark-on-tertiary-container': '#D0E4FF',
+        'dark-error': '#FFB4AB',
+        'dark-on-error': '#690005',
+        'dark-error-container': '#93000A',
+        'dark-on-error-container': '#FFDAD6',
+        'dark-background': '#17130E',
+        'dark-on-background': '#EAE1D8',
+        'dark-surface': '#17130E',
+        'dark-surface-dim': '#17130E',
+        'dark-surface-bright': '#3D3832',
+        'dark-surface-container-lowest': '#110E09',
+        'dark-surface-container-low': '#1F1B16',
+        'dark-surface-container': '#231F19',
+        'dark-surface-container-high': '#2E2923',
+        'dark-surface-container-highest': '#39342E',
+        'dark-on-surface': '#EAE1D8',
+        'dark-surface-variant': '#4F4538',
+        'dark-on-surface-variant': '#D3C4B3',
+        'dark-outline': '#9B8F7F',
+        'dark-outline-variant': '#4F4538',
+        'dark-inverse-surface': '#EAE1D8',
+        'dark-inverse-on-surface': '#34302A',
+        'dark-inverse-primary': '#7D5714',
+      },
+      borderRadius: {
+        'sm': '4px',
+        'DEFAULT': '8px',
+        'md': '12px',
+        'lg': '16px',
+        'xl': '24px',
+        'full': '9999px',
+      },
+      spacing: {
+        'gutter-xs': '4px',
+        'gutter-sm': '8px',
+        'gutter-md': '16px',
+        'gutter-lg': '24px',
+        'gutter-xl': '32px',
+        'section': '48px',
+        'page-margin': '32px',
+      },
+      fontFamily: {
+        'display': ['"Playfair"', 'sans-serif'],
+        'headline': ['"Playfair"', 'sans-serif'],
+        'title': ['"Instrument Sans"', 'sans-serif'],
+        'body': ['"Instrument Sans"', 'sans-serif'],
+        'label': ['"Instrument Sans"', 'sans-serif'],
+        'mono': ['"Red Hat Mono"', 'monospace'],
+      },
+      fontSize: {
+        'display-lg': ['48px', { lineHeight: '56px', letterSpacing: '-0.5px', fontWeight: '700' }],
+        'display-lg-mobile': ['32px', { lineHeight: '40px', letterSpacing: '-0.25px', fontWeight: '700' }],
+        'headline-lg': ['36px', { lineHeight: '44px', letterSpacing: '-0.25px', fontWeight: '700' }],
+        'headline-lg-mobile': ['28px', { lineHeight: '36px', letterSpacing: '-0.25px', fontWeight: '700' }],
+        'headline-md': ['28px', { lineHeight: '36px', letterSpacing: '0px', fontWeight: '700' }],
+        'headline-sm': ['20px', { lineHeight: '28px', letterSpacing: '0px', fontWeight: '600' }],
+        'title-lg': ['18px', { lineHeight: '26px', letterSpacing: '0px', fontWeight: '600' }],
+        'title-md': ['16px', { lineHeight: '24px', letterSpacing: '0px', fontWeight: '600' }],
+        'body-lg': ['16px', { lineHeight: '24px', letterSpacing: '0px', fontWeight: '400' }],
+        'body-md': ['14px', { lineHeight: '20px', letterSpacing: '0px', fontWeight: '400' }],
+        'body-sm': ['12px', { lineHeight: '16px', letterSpacing: '0.1px', fontWeight: '400' }],
+        'label-lg': ['14px', { lineHeight: '20px', letterSpacing: '0.1px', fontWeight: '600' }],
+        'label-md': ['12px', { lineHeight: '16px', letterSpacing: '0.25px', fontWeight: '600' }],
+        'label-sm': ['11px', { lineHeight: '16px', letterSpacing: '0.25px', fontWeight: '500' }],
+        'mono-md': ['13px', { lineHeight: '18px', letterSpacing: '0px', fontWeight: '500' }],
+      },
+      transitionDuration: {
+        'state-change': '120ms',
+        'surface-enter': '220ms',
+        'surface-exit': '150ms',
+      },
+      transitionDelay: {
+        'state-change': '0ms',
+        'surface-enter': '0ms',
+        'surface-exit': '0ms',
+      },
+      transitionTimingFunction: {
+        'state-change': 'ease-out',
+        'surface-enter': 'cubic-bezier(0.2, 0, 0, 1)',
+        'surface-exit': 'cubic-bezier(0.3, 0, 1, 1)',
+      },
+    },
+  },
+};
+if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
+</script>
+  <link href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400;500;600;700&amp;family=Playfair:wght@600;700&amp;family=Red+Hat+Mono:wght@400;500&amp;display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=block" rel="stylesheet">
+  <style>.material-symbols-outlined { display: inline-block; width: 1em; height: 1em; line-height: 1 !important; box-sizing: content-box; overflow: hidden; white-space: nowrap; direction: ltr; vertical-align: middle; }</style>
+</head>
+<body class="bg-light-surface text-light-on-surface font-body">
+  <div class="min-h-screen flex flex-col justify-between">
+    <header class="bg-light-surface-container-lowest border-b border-light-outline-variant">
+      <div class="max-w-7xl mx-auto px-8 py-4 flex items-center justify-between gap-6">
+        <a href="#" class="flex items-center gap-3">
+          <div class="w-9 h-9 rounded-full bg-light-primary flex items-center justify-center text-light-on-primary">
+            <span class="material-symbols-outlined text-[20px]" aria-hidden="true">explore</span>
+          </div>
+          <span class="font-headline text-title-lg text-light-on-surface" data-design-text-token="title-lg">OpportunityScout AI</span>
+        </a>
+        <nav aria-label="Primary" class="hidden lg:flex items-center gap-7">
+          <a href="#" class="font-body text-label-lg text-light-on-surface-variant hover:text-light-on-surface" data-design-text-token="label-lg">Home</a>
+          <a href="#" class="font-body text-label-lg text-light-on-surface-variant hover:text-light-on-surface" data-design-text-token="label-lg">Discover Opportunities</a>
+          <a href="#" class="font-body text-label-lg text-light-on-surface-variant hover:text-light-on-surface" data-design-text-token="label-lg">How It Works</a>
+          <a href="#" class="font-body text-label-lg text-light-primary border-b-2 border-light-primary pb-0.5" data-design-text-token="label-lg">About</a>
+        </nav>
+        <button type="button" class="px-5 py-2 rounded bg-light-primary text-light-on-primary font-body text-label-lg">
+          <span data-design-text-token="label-lg">Get Started</span>
+        </button>
+      </div>
+    </header>
+
+    <main class="flex-1 flex items-center justify-center px-8 py-14">
+      <section class="max-w-6xl w-full bg-light-surface-container-lowest border border-light-outline-variant rounded-lg overflow-hidden shadow-sm grid grid-cols-1 lg:grid-cols-12 items-center">
+        <div class="lg:col-span-6 p-12 flex flex-col gap-6">
+          <h1 class="font-headline text-headline-lg text-light-on-surface" data-design-text-token="headline-lg">
+            About OpportunityScout AI
+          </h1>
+          <p class="font-body text-body-lg text-light-on-surface max-w-prose" data-design-text-token="body-lg">
+            Our mission is to make opportunities easier to discover and evaluate.
+          </p>
+          <p class="font-body text-body-md text-light-on-surface-variant max-w-prose" data-design-text-token="body-md">
+            We connect innovators, entrepreneurs and investors through the power of AI.
+          </p>
+          <div class="pt-2">
+            <button data-component-id="button-primary" data-component-type="button" data-component-variant="primary" type="button" class="inline-flex items-center justify-center px-6 py-3 rounded bg-light-primary text-light-on-primary hover:bg-light-primary-container transition-colors duration-state-change">
+              <span class="font-body text-label-lg" data-design-text-token="label-lg">Learn More</span>
+            </button>
+          </div>
+        </div>
+        <div class="lg:col-span-6 h-full">
+          <img src="https://lh3.googleusercontent.com/aida/ALJJyrC_7kw7LiuTKa3YndVi-vVHQ5zC03O56SZs2wtPfhrFOupmhw_CzTy1XBQLkdYV-M0LNZTNoWTxb-gjNBvfsmqDjys4olUtisUQC6DQUcC3RYRMQATUQ2hGlqQ-uOkRD90HCXkgyeoOafvzSyU4M5oAJISLeiwdsBWPWExnyjyN3hx0UjWbo8U90FXmqJK9ZlyUcf3T-zCF02bfMNARQa-insgg0iEyIUy_d9r-lml-6-0KE0ij6A" alt="OpportunityScout AI leadership in modern glass office" class="w-full h-[440px] object-cover" data-stitch-original-src="2811a34eddf47c1b===../../images/about_founder.jpg">
+        </div>
+      </section>
+    </main>
+
+    <footer class="bg-sidebar text-on-sidebar">
+      <div class="max-w-7xl mx-auto px-8 py-6 flex items-center justify-between">
+        <span class="font-headline text-title-lg text-on-sidebar" data-design-text-token="title-lg">OpportunityScout AI</span>
+        <p class="font-headline text-body-lg italic text-sidebar-muted" data-design-text-token="body-lg">Unlock Opportunities. Build Connections. Create Impact.</p>
+      </div>
+    </footer>
+  </div>
+
+
+</body></html>

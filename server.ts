@@ -1,0 +1,596 @@
+import 'dotenv/config';
+import express from 'express';
+import path from 'path';
+import { fileURLToPath } from 'url';
+import {
+  createUserSupabaseClient,
+  getPublicSupabaseConfig,
+  getServerSupabaseConfigStatus,
+  getSupabaseAdminClient,
+} from './server/supabase';
+import { getDetailedEnvDiagnostics, isConfiguredEnvValue, isValidSupabaseUrl } from './server/env';
+import {
+  AuthenticatedRequest,
+  issueAuthorizedDocumentSignedUrl,
+  issueAuthorizedMessageAttachmentSignedUrl,
+  requireActiveAccount,
+  requireAuth,
+  requireRole,
+  UUID_PATTERN,
+} from './server/middleware/auth';
+import { createRateLimiter } from './server/middleware/rateLimit';
+import {
+  getOpenAIClient,
+  persistOpportunityAnalysis,
+  resolveOpenAIModel,
+  runOpenAIInvestorRecommendations,
+  runOpenAIOpportunityAnalysis,
+} from './server/openai';
+import {
+  fetchVerifiedPaystackTransaction,
+  getPaystackMode,
+  getPaystackStatus,
+  initializePaystackTransaction,
+  isPaystackWebhookEnabled,
+  isValidPaystackReference,
+  PAYSTACK_CATALOG,
+  PaystackCatalogItemId,
+  PaystackVerifiedTransaction,
+  reconcileVerifiedPaystackTransaction,
+  resolvePaystackSecretKey,
+  verifyPaystackWebhookSignature,
+} from './server/paystack';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const PORT = Number(process.env.PORT) || 3000;
+
+const aiRateLimiter = createRateLimiter({
+  windowMs: 60_000,
+  maxRequests: 10,
+  keyPrefix: 'ai',
+});
+
+async function startServer() {
+  const app = express();
+  app.use(
+    express.json({
+      limit: '1mb',
+      verify: (req, _res, buf) => {
+        (req as express.Request & { rawBody?: Buffer }).rawBody = buf;
+      },
+    })
+  );
+
+  app.get('/api/health', (_req, res) => {
+    res.json({ status: 'ok', service: 'OpportunityScout AI' });
+  });
+
+  // Safe configuration readiness check (exposes boolean flags only — never secrets)
+  app.get('/api/supabase/status', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(getServerSupabaseConfigStatus());
+  });
+
+  // Public Supabase browser config (Project URL + public anon key ONLY — NEVER service_role)
+  app.get('/api/supabase/public-config', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(getPublicSupabaseConfig());
+  });
+
+  // Protected runtime environment readiness check (names & booleans ONLY — ZERO secret values).
+  // Accessible only via direct non-proxied localhost in dev OR by an authenticated active admin.
+  app.get('/api/system/env-readiness', (req: AuthenticatedRequest, res, next) => {
+    const remoteAddr = req.socket?.remoteAddress || '';
+    const isDirectLoopbackDev =
+      process.env.NODE_ENV !== 'production' &&
+      !req.headers['x-forwarded-for'] &&
+      (remoteAddr === '127.0.0.1' || remoteAddr === '::1' || remoteAddr === '::ffff:127.0.0.1');
+
+    if (isDirectLoopbackDev) {
+      return next();
+    }
+    return requireAuth(req, res, () =>
+      requireActiveAccount(req, res, () => requireRole('admin')(req, res, next))
+    );
+  }, (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const diagnostics = getDetailedEnvDiagnostics();
+    const adminClient = getSupabaseAdminClient();
+    const userClient = createUserSupabaseClient('verification.placeholder.jwt');
+    const openAiClient = getOpenAIClient();
+    const paystackStatus = getPaystackStatus();
+    const paystackResolved = resolvePaystackSecretKey();
+
+    res.json({
+      ...diagnostics,
+      sdkInitialization: {
+        supabasePublicConfigReady: getPublicSupabaseConfig().isConfigured,
+        supabaseUserClientInitialized: Boolean(userClient),
+        supabaseAdminClientInitialized: Boolean(adminClient),
+        openAiClientInitialized: Boolean(openAiClient),
+        openAiResolvedModel: resolveOpenAIModel(),
+        paystackStatus,
+        paystackTestKeyAccepted: 'key' in paystackResolved,
+        paystackErrorStatus: 'error' in paystackResolved ? paystackResolved.status : null,
+      },
+      failSafeChecks: {
+        insecureSupabaseUrlRejected: !isValidSupabaseUrl('http://insecure.example.com'),
+        livePaystackKeyBlockedInTestMode: 'error' in resolvePaystackSecretKey('sk_live_dummy_check', 'test'),
+        placeholderSecretRejected: !isConfiguredEnvValue('MY_OPENAI_API_KEY'),
+        emptyPaystackKeyRejected: 'error' in resolvePaystackSecretKey('', 'test'),
+      },
+    });
+  });
+
+  // --------------------------------------------------------------------------
+  // PAYSTACK PAYMENT ENDPOINTS (Test Mode Enforced; Server-Side Verification)
+  // --------------------------------------------------------------------------
+  app.get('/api/payments/status', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(getPaystackStatus());
+  });
+
+  app.get('/api/payments/catalog', (_req, res) => {
+    res.json({
+      provider: 'paystack',
+      mode: getPaystackMode(),
+      items: Object.values(PAYSTACK_CATALOG),
+    });
+  });
+
+  app.get('/api/payments/subscription', requireAuth, requireActiveAccount, async (req: AuthenticatedRequest, res) => {
+    const { data, error } = await req.userSupabase!
+      .from('subscriptions')
+      .select('id, plan_code, status, provider, current_period_start, current_period_end, cancel_at_period_end')
+      .eq('user_id', req.authUser!.id)
+      .order('created_at', { ascending: false })
+      .limit(1)
+      .maybeSingle();
+
+    if (error) {
+      return res.status(500).json({ error: 'Unable to load subscription status.' });
+    }
+
+    return res.json({
+      subscription: data
+        ? {
+            id: data.id,
+            planCode: data.plan_code,
+            status: data.status,
+            provider: data.provider,
+            currentPeriodStart: data.current_period_start,
+            currentPeriodEnd: data.current_period_end,
+            cancelAtPeriodEnd: data.cancel_at_period_end,
+          }
+        : null,
+    });
+  });
+
+  app.get('/api/payments/history', requireAuth, requireActiveAccount, async (req: AuthenticatedRequest, res) => {
+    const { data, error } = await req.userSupabase!
+      .from('payment_records')
+      .select('id, provider, purpose, provider_reference, amount_minor, currency, status, opportunity_id, paid_at, created_at')
+      .eq('user_id', req.authUser!.id)
+      .order('created_at', { ascending: false });
+
+    if (error) {
+      return res.status(500).json({ error: 'Unable to load billing history.' });
+    }
+
+    return res.json({
+      records: (data ?? []).map((row) => ({
+        id: row.id,
+        provider: row.provider,
+        purpose: row.purpose,
+        providerReference: row.provider_reference,
+        amountMinor: row.amount_minor,
+        currency: row.currency,
+        status: row.status,
+        opportunityId: row.opportunity_id,
+        paidAt: row.paid_at,
+        createdAt: row.created_at,
+      })),
+    });
+  });
+
+  app.post('/api/payments/paystack/initialize', requireAuth, requireActiveAccount, async (req: AuthenticatedRequest, res) => {
+    const { itemId, opportunityId } = (req.body ?? {}) as {
+      itemId?: string;
+      opportunityId?: string;
+    };
+
+    if (!itemId || !(itemId in PAYSTACK_CATALOG)) {
+      return res.status(400).json({ error: 'Select a valid Paystack subscription tier or premium report.' });
+    }
+
+    if (itemId === 'premium_report') {
+      if (!opportunityId || !UUID_PATTERN.test(opportunityId)) {
+        return res.status(400).json({ error: 'A valid opportunity identifier is required for a premium report.' });
+      }
+      const { data: opp, error: oppErr } = await req.userSupabase!
+        .from('opportunities')
+        .select('id')
+        .eq('id', opportunityId)
+        .single();
+      if (oppErr || !opp) {
+        return res.status(404).json({ error: 'Opportunity not found or inaccessible.' });
+      }
+    } else if (opportunityId && !UUID_PATTERN.test(opportunityId)) {
+      return res.status(400).json({ error: 'Invalid opportunity identifier.' });
+    }
+
+    const appUrl = process.env.APP_URL || `http://localhost:${PORT}`;
+    const result = await initializePaystackTransaction({
+      userId: req.authUser!.id,
+      email: req.authUser!.email,
+      itemId: itemId as PaystackCatalogItemId,
+      opportunityId: opportunityId ?? null,
+      callbackUrl: `${appUrl}/pricing`,
+      adminSupabase: getSupabaseAdminClient(),
+    });
+
+    if ('error' in result) {
+      return res.status(result.status).json({ error: result.error });
+    }
+
+    return res.json(result);
+  });
+
+  app.post('/api/payments/paystack/verify', requireAuth, requireActiveAccount, async (req: AuthenticatedRequest, res) => {
+    const { reference } = (req.body ?? {}) as { reference?: string };
+    if (!reference || !isValidPaystackReference(reference)) {
+      return res.status(400).json({ error: 'Valid Paystack transaction reference is required.' });
+    }
+
+    const verifyResult = await fetchVerifiedPaystackTransaction(reference);
+    if ('error' in verifyResult) {
+      return res.status(verifyResult.status).json({ error: verifyResult.error });
+    }
+
+    const reconciled = await reconcileVerifiedPaystackTransaction({
+      transaction: verifyResult.transaction,
+      expectedUserId: req.authUser!.id,
+      mode: verifyResult.mode,
+      adminSupabase: getSupabaseAdminClient(),
+    });
+
+    if ('error' in reconciled) {
+      return res.status(reconciled.status).json({ error: reconciled.error });
+    }
+
+    return res.json(reconciled);
+  });
+
+  // Paystack webhook handler — prepared with HMAC-SHA512 raw-body verification,
+  // intentionally disabled by default until PAYSTACK_WEBHOOK_ENABLED="true" is approved.
+  app.post('/api/payments/paystack/webhook', async (req, res) => {
+    if (!isPaystackWebhookEnabled()) {
+      return res.status(503).json({
+        error: 'Paystack webhook processing is currently disabled (development Test Mode).',
+      });
+    }
+
+    const rawBody = (req as express.Request & { rawBody?: Buffer }).rawBody;
+    const signature = req.headers['x-paystack-signature'];
+    const sigValue = Array.isArray(signature) ? signature[0] : signature;
+
+    if (!rawBody || !verifyPaystackWebhookSignature(rawBody, sigValue)) {
+      return res.status(401).json({ error: 'Invalid Paystack webhook signature.' });
+    }
+
+    const event = (req.body ?? {}) as {
+      event?: string;
+      data?: PaystackVerifiedTransaction & { id?: number | string };
+    };
+
+    if (
+      event.event === 'charge.success' &&
+      event.data?.reference &&
+      isValidPaystackReference(event.data.reference) &&
+      event.data.metadata?.user_id &&
+      UUID_PATTERN.test(event.data.metadata.user_id)
+    ) {
+      const reconciled = await reconcileVerifiedPaystackTransaction({
+        transaction: event.data,
+        expectedUserId: event.data.metadata.user_id,
+        mode: getPaystackMode(),
+        webhookEventId: event.data.id ? `paystack_${event.data.id}` : `paystack_ref_${event.data.reference}`,
+        adminSupabase: getSupabaseAdminClient(),
+      });
+
+      if ('error' in reconciled) {
+        return res.status(400).json({ error: reconciled.error });
+      }
+    }
+
+    return res.json({ received: true });
+  });
+
+  // Authenticated profile verification endpoint powered by Supabase JWT + RLS
+  app.get('/api/auth/me', requireAuth, (req: AuthenticatedRequest, res) => {
+    res.json({ user: req.authUser });
+  });
+
+  // Private document download endpoint (verifies RLS authorization before issuing 60s signed URL)
+  app.get('/api/documents/:documentId/signed-url', requireAuth, async (req: AuthenticatedRequest, res) => {
+    const result = await issueAuthorizedDocumentSignedUrl(req, req.params.documentId, 60);
+    if ('error' in result) {
+      return res.status(result.status).json({ error: result.error });
+    }
+    return res.json(result);
+  });
+
+  // Private message attachment download endpoint (verifies connection participation via RLS before signing)
+  app.get('/api/attachments/:attachmentId/signed-url', requireAuth, async (req: AuthenticatedRequest, res) => {
+    const result = await issueAuthorizedMessageAttachmentSignedUrl(req, req.params.attachmentId, 60);
+    if ('error' in result) {
+      return res.status(result.status).json({ error: result.error });
+    }
+    return res.json(result);
+  });
+
+  // --------------------------------------------------------------------------
+  // OPENAI DECISION-SUPPORT ENDPOINTS (Authenticated, Authorized, Rate-Limited)
+  // --------------------------------------------------------------------------
+  app.post(
+    '/api/opportunities/:opportunityId/analyze',
+    requireAuth,
+    requireActiveAccount,
+    aiRateLimiter,
+    requireRole('owner', 'admin'),
+    async (req: AuthenticatedRequest, res) => {
+      const opportunityId = req.params.opportunityId;
+      if (!UUID_PATTERN.test(opportunityId)) {
+        return res.status(400).json({ error: 'Invalid opportunity identifier.' });
+      }
+
+      const openai = getOpenAIClient();
+      if (!openai) {
+        return res.status(503).json({
+          error: 'OpenAI API key is not configured on the server. Configure OPENAI_API_KEY in Settings > Secrets.',
+        });
+      }
+
+      // Verify caller access under RLS and enforce owner-or-admin authorization
+      const { data: opp, error: oppErr } = await req.userSupabase!
+        .from('opportunities')
+        .select('id, owner_id, owner_privacy_mode, title, category, sector, location, stage, short_description, full_description, funding_target_label, key_metrics')
+        .eq('id', opportunityId)
+        .single();
+
+      if (oppErr || !opp) {
+        return res.status(404).json({ error: 'Opportunity not found or access denied.' });
+      }
+
+      if (req.authUser!.role !== 'admin' && opp.owner_id !== req.authUser!.id) {
+        return res.status(403).json({
+          error: 'Forbidden: only the opportunity owner or an administrator may run persisted AI analysis.',
+        });
+      }
+
+      try {
+        const analysis = await runOpenAIOpportunityAnalysis(openai, {
+          title: opp.title,
+          category: opp.category,
+          sector: opp.sector,
+          location: opp.location,
+          stage: opp.stage,
+          ownerPrivacyMode: opp.owner_privacy_mode,
+          shortDescription: opp.short_description,
+          fullDescription: opp.full_description,
+          fundingTarget: opp.funding_target_label ?? undefined,
+          metrics: opp.key_metrics,
+        });
+
+        const stored = await persistOpportunityAnalysis({
+          adminSupabase: getSupabaseAdminClient(),
+          opportunityId: opp.id,
+          requestedByUserId: req.authUser!.id,
+          analysis,
+        });
+
+        return res.json({
+          summary: analysis.summary,
+          suggestedCategory: analysis.suggestedCategory,
+          missingInformation: analysis.missingInformation,
+          reviewQuestions: analysis.reviewQuestions,
+          investmentThesis: analysis.investmentThesis,
+          riskConsiderations: analysis.riskConsiderations,
+          analysisDate: analysis.analysisDate,
+          disclaimer: analysis.disclaimer,
+          persisted: stored.persisted,
+          versionNumber: stored.versionNumber,
+        });
+      } catch (err: unknown) {
+        const message = err instanceof Error ? err.message : 'Failed to analyze opportunity via OpenAI.';
+        console.error('OpenAI opportunity analysis error:', message);
+        return res.status(500).json({ error: 'Unable to complete AI opportunity analysis.' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/analyze-opportunity',
+    requireAuth,
+    requireActiveAccount,
+    aiRateLimiter,
+    requireRole('owner', 'admin'),
+    async (req: AuthenticatedRequest, res) => {
+      const openai = getOpenAIClient();
+      if (!openai) {
+        return res.status(503).json({
+          error: 'OpenAI API key is not configured on the server. Configure OPENAI_API_KEY in Settings > Secrets.',
+        });
+      }
+
+      const {
+        opportunityId,
+        title,
+        category,
+        sector,
+        location,
+        stage,
+        shortDescription,
+        fullDescription,
+        ownerName,
+        ownerPrivacyMode,
+        fundingTarget,
+        metrics,
+      } = req.body ?? {};
+
+      // If linked to a persisted opportunity UUID, verify ownership/admin and persist versioned output
+      if (opportunityId !== undefined && opportunityId !== null && opportunityId !== '') {
+        if (typeof opportunityId !== 'string' || !UUID_PATTERN.test(opportunityId)) {
+          return res.status(400).json({ error: 'Invalid opportunity identifier.' });
+        }
+
+        const { data: opp, error: oppErr } = await req.userSupabase!
+          .from('opportunities')
+          .select('id, owner_id, owner_privacy_mode, title, category, sector, location, stage, short_description, full_description, funding_target_label, key_metrics')
+          .eq('id', opportunityId)
+          .single();
+
+        if (oppErr || !opp) {
+          return res.status(404).json({ error: 'Opportunity not found or access denied.' });
+        }
+
+        if (req.authUser!.role !== 'admin' && opp.owner_id !== req.authUser!.id) {
+          return res.status(403).json({
+            error: 'Forbidden: only the opportunity owner or an administrator may analyze this opportunity.',
+          });
+        }
+
+        try {
+          const analysis = await runOpenAIOpportunityAnalysis(openai, {
+            title: opp.title,
+            category: opp.category,
+            sector: opp.sector,
+            location: opp.location,
+            stage: opp.stage,
+            ownerPrivacyMode: opp.owner_privacy_mode,
+            shortDescription: opp.short_description,
+            fullDescription: opp.full_description,
+            fundingTarget: opp.funding_target_label ?? undefined,
+            metrics: opp.key_metrics,
+          });
+
+          const stored = await persistOpportunityAnalysis({
+            adminSupabase: getSupabaseAdminClient(),
+            opportunityId: opp.id,
+            requestedByUserId: req.authUser!.id,
+            analysis,
+          });
+
+          return res.json({
+            summary: analysis.summary,
+            suggestedCategory: analysis.suggestedCategory,
+            missingInformation: analysis.missingInformation,
+            reviewQuestions: analysis.reviewQuestions,
+            investmentThesis: analysis.investmentThesis,
+            riskConsiderations: analysis.riskConsiderations,
+            analysisDate: analysis.analysisDate,
+            disclaimer: analysis.disclaimer,
+            persisted: stored.persisted,
+            versionNumber: stored.versionNumber,
+          });
+        } catch (err: unknown) {
+          const message = err instanceof Error ? err.message : 'Failed to analyze opportunity via OpenAI.';
+          console.error('OpenAI analyze-opportunity (persisted) error:', message);
+          return res.status(500).json({ error: 'Unable to complete AI opportunity analysis.' });
+        }
+      }
+
+      if (typeof title !== 'string' || !title.trim() || typeof sector !== 'string' || !sector.trim()) {
+        return res.status(400).json({ error: 'Opportunity title and sector are required for AI analysis.' });
+      }
+
+      try {
+        const analysis = await runOpenAIOpportunityAnalysis(openai, {
+          title,
+          category,
+          sector,
+          location,
+          stage,
+          shortDescription,
+          fullDescription,
+          ownerName,
+          ownerPrivacyMode,
+          fundingTarget,
+          metrics,
+        });
+
+        return res.json({
+          summary: analysis.summary,
+          suggestedCategory: analysis.suggestedCategory,
+          missingInformation: analysis.missingInformation,
+          reviewQuestions: analysis.reviewQuestions,
+          investmentThesis: analysis.investmentThesis,
+          riskConsiderations: analysis.riskConsiderations,
+          analysisDate: analysis.analysisDate,
+          disclaimer: analysis.disclaimer,
+        });
+      } catch (err: unknown) {
+        const message = err instanceof Error ? err.message : 'Failed to analyze opportunity via OpenAI.';
+        console.error('OpenAI analyze-opportunity error:', message);
+        return res.status(500).json({ error: 'Unable to complete AI opportunity analysis.' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/ai-recommendations',
+    requireAuth,
+    requireActiveAccount,
+    aiRateLimiter,
+    requireRole('investor', 'admin'),
+    async (req: AuthenticatedRequest, res) => {
+      const openai = getOpenAIClient();
+      if (!openai) {
+        return res.status(503).json({
+          error: 'OpenAI API key is not configured on the server. Configure OPENAI_API_KEY in Settings > Secrets.',
+        });
+      }
+
+      const { focusSectors = [], preferredLocations = [], opportunities = [] } = req.body ?? {};
+      if (!Array.isArray(opportunities)) {
+        return res.status(400).json({ error: 'Opportunities list must be an array.' });
+      }
+
+      try {
+        const result = await runOpenAIInvestorRecommendations(openai, {
+          focusSectors: Array.isArray(focusSectors) ? focusSectors : [],
+          preferredLocations: Array.isArray(preferredLocations) ? preferredLocations : [],
+          opportunities,
+        });
+        return res.json(result);
+      } catch (err: unknown) {
+        const message = err instanceof Error ? err.message : 'Failed to generate AI recommendations via OpenAI.';
+        console.error('OpenAI ai-recommendations error:', message);
+        return res.status(500).json({ error: 'Unable to generate AI recommendations.' });
+      }
+    }
+  );
+
+  if (process.env.NODE_ENV !== 'production') {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distPath = path.resolve(__dirname, 'dist');
+    app.use(express.static(distPath));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distPath, 'index.html'));
+    });
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`OpportunityScout AI server listening on http://localhost:${PORT}`);
+  });
+}
+
+startServer();

@@ -6,19 +6,39 @@ import { ROUTES } from '../lib/constants';
 interface ProtectedRouteProps {
   currentRole: AccountRole | null;
   allowedRoles?: AccountRole[];
+  isLoading?: boolean;
   children: React.ReactNode;
 }
 
 /**
  * Route guard protecting private workspace routes (/owner, /investor, /admin, /scout, /messages).
- * Unauthenticated visitors are redirected to /login so protected workspaces are never publicly exposed.
+ * Waits for initial Supabase authentication hydration before redirecting so browser refreshes
+ * and deep links preserve signed-in sessions cleanly.
  */
 export const ProtectedRoute: React.FC<ProtectedRouteProps> = ({
   currentRole,
   allowedRoles,
+  isLoading = false,
   children,
 }) => {
   const location = useLocation();
+
+  if (isLoading && !currentRole) {
+    return (
+      <main className="min-h-screen bg-cream dark:bg-dark-surface flex items-center justify-center px-6">
+        <div
+          role="status"
+          aria-live="polite"
+          className="flex flex-col items-center gap-3 text-center"
+        >
+          <div className="w-8 h-8 rounded-full border-2 border-gold-accent border-t-transparent animate-spin" />
+          <p className="font-body text-body-md text-light-on-surface-variant dark:text-dark-on-surface-variant">
+            Restoring your workspace session...
+          </p>
+        </div>
+      </main>
+    );
+  }
 
   if (!currentRole) {
     return (

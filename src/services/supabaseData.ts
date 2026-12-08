@@ -230,7 +230,7 @@ export async function signUpLiveUser(params: {
       emailRedirectTo: `${window.location.origin}/login`,
       data: {
         full_name: params.fullName,
-        role: params.accountType,
+        account_type: params.accountType,
       },
     },
   });

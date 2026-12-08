@@ -758,6 +758,7 @@ describe('SQL Migrations, Security Policies & TypeScript Schema Consistency', ()
       'src/services/payments.ts',
       'src/pages/MarketingPages.tsx',
       'server/paystack.ts',
+      'server/app.ts',
       'server.ts',
     ];
     for (const file of filesToCheck) {
@@ -1027,6 +1028,8 @@ describe('OpenAI Sole AI Provider, Endpoint Security, Rate Limiting & Persistenc
     const pkg = readProjectFile('package.json');
     const envExample = readProjectFile('.env.example');
     const serverEntry = readProjectFile('server.ts');
+    const serverApp = readProjectFile('server/app.ts');
+    const vercelApiEntry = readProjectFile('api/index.ts');
     const aiService = readProjectFile('src/services/ai.ts');
     const investorDash = readProjectFile('src/pages/InvestorDashboardPage.tsx');
 
@@ -1035,23 +1038,23 @@ describe('OpenAI Sole AI Provider, Endpoint Security, Rate Limiting & Persistenc
     expect(envExample).not.toContain('GEMINI_API_KEY');
     expect(envExample).toContain('OPENAI_API_KEY=');
 
-    for (const fileContent of [serverEntry, aiService, investorDash]) {
+    for (const fileContent of [serverEntry, serverApp, vercelApiEntry, aiService, investorDash]) {
       expect(fileContent.toLowerCase()).not.toContain('@google/genai');
       expect(fileContent.toLowerCase()).not.toContain('gemini');
     }
   });
 
   it('enforces auth, active-account, role authorization, and rate limiting on ALL 3 Express AI endpoints', () => {
-    const serverEntry = readProjectFile('server.ts');
+    const serverApp = readProjectFile('server/app.ts');
 
     // Verify all 3 AI routes are wired with requireAuth, requireActiveAccount, aiRateLimiter, and requireRole
-    expect(serverEntry).toMatch(
+    expect(serverApp).toMatch(
       /app\.post\(\s*'\/api\/opportunities\/:opportunityId\/analyze',\s*requireAuth,\s*requireActiveAccount,\s*aiRateLimiter,\s*requireRole\('owner',\s*'admin'\)/s
     );
-    expect(serverEntry).toMatch(
+    expect(serverApp).toMatch(
       /app\.post\(\s*'\/api\/analyze-opportunity',\s*requireAuth,\s*requireActiveAccount,\s*aiRateLimiter,\s*requireRole\('owner',\s*'admin'\)/s
     );
-    expect(serverEntry).toMatch(
+    expect(serverApp).toMatch(
       /app\.post\(\s*'\/api\/ai-recommendations',\s*requireAuth,\s*requireActiveAccount,\s*aiRateLimiter,\s*requireRole\('investor',\s*'admin'\)/s
     );
   });
@@ -1258,4 +1261,103 @@ describe('OpenAI Sole AI Provider, Endpoint Security, Rate Limiting & Persistenc
     expect(insertOp?.payload?.completion_tokens).toBe(220);
   });
 });
+
+// ============================================================================
+// 7. VERCEL PRODUCTION DEPLOYMENT READINESS, SERVERLESS ISOLATION & HYDRATION
+// ============================================================================
+describe('Vercel Production Deployment Readiness, Serverless Isolation & Auth Hydration', () => {
+  it('configures vercel.json with Vite output, API rewrite before SPA fallback, maxDuration, and security headers', () => {
+    const raw = readProjectFile('vercel.json');
+    const cfg = JSON.parse(raw) as {
+      framework: string;
+      buildCommand: string;
+      outputDirectory: string;
+      functions: Record<string, { maxDuration: number }>;
+      headers: Array<{ source: string; headers: Array<{ key: string; value: string }> }>;
+      rewrites: Array<{ source: string; destination: string }>;
+    };
+
+    expect(cfg.framework).toBe('vite');
+    expect(cfg.buildCommand).toBe('npm run build');
+    expect(cfg.outputDirectory).toBe('dist');
+    expect(cfg.functions['api/index.ts']?.maxDuration).toBeGreaterThanOrEqual(30);
+
+    // API rewrite MUST come before SPA fallback so /api/* never returns index.html
+    const apiIdx = cfg.rewrites.findIndex((r) => r.source === '/api/(.*)' && r.destination === '/api');
+    const spaIdx = cfg.rewrites.findIndex((r) => r.source === '/(.*)' && r.destination === '/index.html');
+    expect(apiIdx).toBeGreaterThanOrEqual(0);
+    expect(spaIdx).toBeGreaterThan(apiIdx);
+
+    // Essential production HTTP security headers
+    const globalHeaders = cfg.headers.find((h) => h.source === '/(.*)')?.headers ?? [];
+    const headerKeys = globalHeaders.map((h) => h.key.toLowerCase());
+    expect(headerKeys).toContain('x-content-type-options');
+    expect(headerKeys).toContain('x-frame-options');
+    expect(headerKeys).toContain('referrer-policy');
+    expect(headerKeys).toContain('permissions-policy');
+    expect(headerKeys).toContain('strict-transport-security');
+  });
+
+  it('keeps Vercel serverless entrypoint (api/index.ts & server/app.ts) free of Vite imports and app.listen()', () => {
+    const apiEntry = readProjectFile('api/index.ts')
+      .replace(/\/\*[\s\S]*?\*\//g, '')
+      .replace(/\/\/[^\n]*/g, '');
+    const serverApp = readProjectFile('server/app.ts')
+      .replace(/\/\*[\s\S]*?\*\//g, '')
+      .replace(/\/\/[^\n]*/g, '');
+    const localServer = readProjectFile('server.ts');
+
+    expect(apiEntry).toContain("from '../server/app'");
+    expect(apiEntry).toContain('export default apiApp');
+    expect(apiEntry).not.toContain('vite');
+    expect(apiEntry).not.toContain('.listen(');
+
+    expect(serverApp).not.toMatch(/import\(['"]vite['"]\)|from\s+['"]vite['"]/);
+    expect(serverApp).not.toContain('.listen(');
+    expect(serverApp).toContain("app.disable('x-powered-by')");
+    expect(serverApp).toContain("app.use('/api',");
+    expect(serverApp).toContain('Invalid JSON request payload.');
+
+    // Local/AI Studio server preserves Vite dev middleware & app.listen() while mounting createApiApp()
+    expect(localServer).toContain('createApiApp');
+    expect(localServer).toContain("import('vite')");
+    expect(localServer).toContain('app.listen(');
+  });
+
+  it('resolves canonical callback URL with priority APP_URL -> VERCEL_URL -> localhost', async () => {
+    const { resolveCanonicalAppUrl } = await import('../server/app');
+
+    expect(
+      resolveCanonicalAppUrl({
+        APP_URL: 'https://opportunityscout.example.com/',
+        VERCEL_URL: 'preview-abc.vercel.app',
+      })
+    ).toBe('https://opportunityscout.example.com');
+
+    expect(
+      resolveCanonicalAppUrl({
+        APP_URL: '',
+        VERCEL_URL: 'opportunityscout-git-feat.vercel.app',
+      })
+    ).toBe('https://opportunityscout-git-feat.vercel.app');
+
+    expect(resolveCanonicalAppUrl({ PORT: '3000' })).toBe('http://localhost:3000');
+  });
+
+  it('uses account_type in live owner signup metadata and waits for auth hydration on protected routes', () => {
+    const supabaseData = readProjectFile('src/services/supabaseData.ts');
+    const appFile = readProjectFile('src/App.tsx');
+    const protectedRoute = readProjectFile('src/components/ProtectedRoute.tsx');
+    const pkg = JSON.parse(readProjectFile('package.json')) as { engines?: { node?: string } };
+
+    expect(supabaseData).toContain('account_type: params.accountType');
+    expect(supabaseData).not.toContain('role: params.accountType');
+
+    expect(appFile).toContain('authHydrating');
+    expect(appFile).toContain('isLoading={authHydrating}');
+    expect(protectedRoute).toContain('if (isLoading && !currentRole)');
+    expect(pkg.engines?.node).toBe('22.x');
+  });
+});
+
 

@@ -80,6 +80,7 @@ export default function App() {
   const [darkMode, setDarkMode] = useState(false);
 
   // Authenticated session state (hydrated from Supabase Auth + public.profiles when live)
+  const [authHydrating, setAuthHydrating] = useState(true);
   const [currentUserId, setCurrentUserId] = useState<string | null>(null);
   const [currentRole, setCurrentRole] = useState<AccountRole | null>(null);
   const [userProfiles, setUserProfiles] = useState<Record<AccountRole, UserProfile>>(DEFAULT_USER_PROFILES);
@@ -107,69 +108,75 @@ export default function App() {
     let unsubscribe: (() => void) | null = null;
 
     const syncLiveWorkspace = async () => {
-      const client = await initSupabaseBrowserClient();
-      if (!client || !active) return;
+      try {
+        const client = await initSupabaseBrowserClient();
+        if (!client || !active) return;
 
-      const refreshAllData = async () => {
-        try {
-          const liveProfile = await loadCurrentLiveAuthProfile(client);
-          if (!active) return;
-
-          if (liveProfile) {
-            setCurrentUserId(liveProfile.id);
-            setCurrentRole(liveProfile.role);
-            setUserProfiles((prev) => ({
-              ...prev,
-              [liveProfile.role]: liveProfile.profile,
-            }));
-          } else {
-            setCurrentUserId(null);
-            setCurrentRole(null);
-          }
-
-          const liveOpps = await fetchLiveOpportunities(client);
-          if (!active) return;
-          if (liveOpps.length > 0) {
-            setOpportunities(liveOpps);
-          }
-
-          if (liveProfile) {
-            const [liveSaved, liveInterests, liveConvs] = await Promise.all([
-              fetchLiveSavedOpportunityIds(client, liveProfile.id),
-              fetchLiveInterestRequests(client, liveOpps.length > 0 ? liveOpps : INITIAL_OPPORTUNITIES),
-              fetchLiveConversations(
-                client,
-                liveProfile.id,
-                liveOpps.length > 0 ? liveOpps : INITIAL_OPPORTUNITIES
-              ),
-            ]);
-
+        const refreshAllData = async () => {
+          try {
+            const liveProfile = await loadCurrentLiveAuthProfile(client);
             if (!active) return;
-            setSavedIds(liveSaved);
-            setInterestRequests(liveInterests);
-            setConversations(liveConvs);
-            if (liveConvs.length > 0) {
-              setActiveConversationId(liveConvs[0].id);
+
+            if (liveProfile) {
+              setCurrentUserId(liveProfile.id);
+              setCurrentRole(liveProfile.role);
+              setUserProfiles((prev) => ({
+                ...prev,
+                [liveProfile.role]: liveProfile.profile,
+              }));
+            } else {
+              setCurrentUserId(null);
+              setCurrentRole(null);
             }
 
-            if (liveProfile.role === 'admin') {
-              const liveUsers = await fetchLivePlatformUsers(client);
-              if (active && liveUsers.length > 0) {
-                setPlatformUsers(liveUsers);
+            const liveOpps = await fetchLiveOpportunities(client);
+            if (!active) return;
+            if (liveOpps.length > 0) {
+              setOpportunities(liveOpps);
+            }
+
+            if (liveProfile) {
+              const [liveSaved, liveInterests, liveConvs] = await Promise.all([
+                fetchLiveSavedOpportunityIds(client, liveProfile.id),
+                fetchLiveInterestRequests(client, liveOpps.length > 0 ? liveOpps : INITIAL_OPPORTUNITIES),
+                fetchLiveConversations(
+                  client,
+                  liveProfile.id,
+                  liveOpps.length > 0 ? liveOpps : INITIAL_OPPORTUNITIES
+                ),
+              ]);
+
+              if (!active) return;
+              setSavedIds(liveSaved);
+              setInterestRequests(liveInterests);
+              setConversations(liveConvs);
+              if (liveConvs.length > 0) {
+                setActiveConversationId(liveConvs[0].id);
+              }
+
+              if (liveProfile.role === 'admin') {
+                const liveUsers = await fetchLivePlatformUsers(client);
+                if (active && liveUsers.length > 0) {
+                  setPlatformUsers(liveUsers);
+                }
               }
             }
+          } catch (err) {
+            console.error('Supabase sync error:', err instanceof Error ? err.message : 'Unknown error');
           }
-        } catch (err) {
-          console.error('Supabase sync error:', err instanceof Error ? err.message : 'Unknown error');
+        };
+
+        await refreshAllData();
+
+        const { data: authSub } = client.auth.onAuthStateChange(() => {
+          void refreshAllData();
+        });
+        unsubscribe = () => authSub.subscription.unsubscribe();
+      } finally {
+        if (active) {
+          setAuthHydrating(false);
         }
-      };
-
-      await refreshAllData();
-
-      const { data: authSub } = client.auth.onAuthStateChange(() => {
-        void refreshAllData();
-      });
-      unsubscribe = () => authSub.subscription.unsubscribe();
+      }
     };
 
     void syncLiveWorkspace();
@@ -547,7 +554,7 @@ export default function App() {
         <Route
           path={ROUTES.owner}
           element={
-            <ProtectedRoute currentRole={currentRole} allowedRoles={['owner', 'admin']}>
+            <ProtectedRoute currentRole={currentRole} allowedRoles={['owner', 'admin']} isLoading={authHydrating}>
               <OwnerDashboardPage
                 user={userProfiles.owner}
                 opportunities={opportunities}
@@ -567,7 +574,7 @@ export default function App() {
         <Route
           path={ROUTES.investor}
           element={
-            <ProtectedRoute currentRole={currentRole} allowedRoles={['investor', 'admin']}>
+            <ProtectedRoute currentRole={currentRole} allowedRoles={['investor', 'admin']} isLoading={authHydrating}>
               <InvestorDashboardPage
                 user={userProfiles.investor}
                 opportunities={opportunities}
@@ -587,7 +594,7 @@ export default function App() {
         <Route
           path={ROUTES.scout}
           element={
-            <ProtectedRoute currentRole={currentRole} allowedRoles={['scout', 'admin']}>
+            <ProtectedRoute currentRole={currentRole} allowedRoles={['scout', 'admin']} isLoading={authHydrating}>
               <ScoutDashboardPage
                 user={userProfiles.scout}
                 opportunities={opportunities}
@@ -603,7 +610,7 @@ export default function App() {
         <Route
           path={ROUTES.admin}
           element={
-            <ProtectedRoute currentRole={currentRole} allowedRoles={['admin']}>
+            <ProtectedRoute currentRole={currentRole} allowedRoles={['admin']} isLoading={authHydrating}>
               <AdminDashboardPage
                 user={userProfiles.admin}
                 opportunities={opportunities}
@@ -622,7 +629,7 @@ export default function App() {
         <Route
           path={ROUTES.messages}
           element={
-            <ProtectedRoute currentRole={currentRole}>
+            <ProtectedRoute currentRole={currentRole} isLoading={authHydrating}>
               <MessagesPage
                 currentRole={currentRole}
                 conversations={conversations}

@@ -1,6 +1,7 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import {
+  AlertCircle,
   ArrowLeft,
   ArrowRight,
   Briefcase,
@@ -8,6 +9,7 @@ import {
   Eye,
   EyeOff,
   KeyRound,
+  Loader2,
   Lock,
   MailCheck,
   RefreshCw,
@@ -27,19 +29,32 @@ import { PublicLayout } from '../components/PublicLayout';
 import { SafeImage } from '../components/SafeImage';
 import { Button } from '../components/ui/button';
 import { Input } from '../components/ui/input';
-import { isLiveSupabaseEnabled } from '../lib/supabase/client';
+import { initSupabaseBrowserClient, isLiveSupabaseEnabled } from '../lib/supabase/client';
 import {
+  AuthActionError,
+  completeOAuthCallbackLive,
+  normalizeAuthErrorMessage,
+  parseOAuthCallbackParams,
   requestPasswordResetLive,
   resendVerificationEmailLive,
+  sanitizePostAuthRedirectPath,
   signInLiveUser,
   signInWithGoogleLive,
+  signOutLiveUser,
   signUpLiveUser,
   updatePasswordLive,
 } from '../services/supabaseData';
 
+const RESEND_COOLDOWN_SECONDS = 60;
+
 interface AuthLoginProps {
   currentRole: AccountRole | null;
-  onAuthSuccess: (role: AccountRole, details?: { name?: string; email?: string }) => void;
+  onAuthSuccess: (role: AccountRole, details?: { id?: string; name?: string; email?: string }) => void;
+}
+
+interface AuthRegisterProps {
+  currentRole: AccountRole | null;
+  onAuthSuccess?: (role: AccountRole, details?: { id?: string; name?: string; email?: string }) => void;
 }
 
 const GoogleMark: React.FC = () => (
@@ -63,11 +78,29 @@ const GoogleMark: React.FC = () => (
   </svg>
 );
 
-function getDashboardRouteForRole(role: AccountRole): string {
+export function getDashboardRouteForRole(role: AccountRole): string {
   if (role === 'admin') return ROUTES.admin;
   if (role === 'investor') return ROUTES.investor;
   if (role === 'scout') return ROUTES.scout;
   return ROUTES.owner;
+}
+
+function useCooldownTimer(initialSeconds = 0) {
+  const [secondsLeft, setSecondsLeft] = useState(initialSeconds);
+
+  useEffect(() => {
+    if (secondsLeft <= 0) return;
+    const timer = window.setInterval(() => {
+      setSecondsLeft((prev) => (prev <= 1 ? 0 : prev - 1));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [secondsLeft]);
+
+  return {
+    secondsLeft,
+    isCoolingDown: secondsLeft > 0,
+    startCooldown: (seconds = RESEND_COOLDOWN_SECONDS) => setSecondsLeft(seconds),
+  };
 }
 
 /* ============================================================================
@@ -76,22 +109,63 @@ function getDashboardRouteForRole(role: AccountRole): string {
 export const LoginPage: React.FC<AuthLoginProps> = ({ currentRole, onAuthSuccess }) => {
   const navigate = useNavigate();
   const location = useLocation();
-  const routeState = (location.state as { from?: string; authRequired?: boolean; resetSuccess?: boolean } | null) ?? null;
+  const routeState =
+    (location.state as {
+      from?: string;
+      authRequired?: boolean;
+      resetSuccess?: boolean;
+      authError?: string;
+      emailVerified?: boolean;
+    } | null) ?? null;
+
+  const safeRequestedPath = sanitizePostAuthRedirectPath(routeState?.from);
 
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [selectedRole, setSelectedRole] = useState<AccountRole>('investor');
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
-  const [authError, setAuthError] = useState<string | null>(null);
+  const [authError, setAuthError] = useState<string | null>(routeState?.authError ?? null);
+  const [needsEmailResend, setNeedsEmailResend] = useState(false);
+  const [resendStatus, setResendStatus] = useState<string | null>(null);
+  const [isResending, setIsResending] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [isGoogleLoading, setIsGoogleLoading] = useState(false);
   const [googleNotice, setGoogleNotice] = useState(false);
+
+  const submitLockRef = useRef(false);
+  const resendCooldown = useCooldownTimer(0);
   const liveSupabase = isLiveSupabaseEnabled();
+
+  // Handle any OAuth error query/hash parameters redirected directly to /login
+  useEffect(() => {
+    const parsed = parseOAuthCallbackParams(location.search, location.hash);
+    if (parsed.errorCode || parsed.errorDescription) {
+      setAuthError(
+        normalizeAuthErrorMessage(
+          { code: parsed.errorCode ?? '', message: parsed.errorDescription ?? parsed.errorCode ?? '' },
+          'Sign-in could not be completed. Please try again.'
+        )
+      );
+    }
+  }, [location.search, location.hash]);
+
+  // Redirect already authenticated users away from /login without looping
+  useEffect(() => {
+    if (currentRole) {
+      navigate(safeRequestedPath || getDashboardRouteForRole(currentRole), { replace: true });
+    }
+  }, [currentRole, navigate, safeRequestedPath]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submitLockRef.current || isSubmitting || isGoogleLoading) return;
+
     setGoogleNotice(false);
     setAuthError(null);
+    setNeedsEmailResend(false);
+    setResendStatus(null);
+
     const parsed = loginSchema.safeParse({ email, password });
 
     if (!parsed.success) {
@@ -105,50 +179,83 @@ export const LoginPage: React.FC<AuthLoginProps> = ({ currentRole, onAuthSuccess
     }
 
     setFieldErrors({});
+    submitLockRef.current = true;
     setIsSubmitting(true);
-
-    const requestedPath = routeState?.from;
 
     if (liveSupabase) {
       try {
         const liveProfile = await signInLiveUser(parsed.data.email, parsed.data.password);
         onAuthSuccess(liveProfile.role, {
+          id: liveProfile.id,
           name: liveProfile.profile.name,
           email: liveProfile.profile.email,
         });
-        navigate(requestedPath || getDashboardRouteForRole(liveProfile.role), { replace: true });
+        navigate(safeRequestedPath || getDashboardRouteForRole(liveProfile.role), { replace: true });
       } catch (err: unknown) {
-        setAuthError(err instanceof Error ? err.message : 'Unable to sign in. Please check your credentials.');
+        setAuthError(
+          normalizeAuthErrorMessage(err, 'Unable to sign in. Please check your credentials.')
+        );
+        if (err instanceof AuthActionError && err.isEmailNotConfirmed) {
+          setNeedsEmailResend(true);
+        }
       } finally {
+        submitLockRef.current = false;
         setIsSubmitting(false);
       }
       return;
     }
 
-    // Preview fallback when Supabase keys are not yet configured in Settings > Secrets
+    // Preview fallback when Supabase environment is not configured
     let targetRole: AccountRole = selectedRole;
-    if (requestedPath === ROUTES.owner) targetRole = 'owner';
-    if (requestedPath === ROUTES.investor) targetRole = 'investor';
-    if (requestedPath === ROUTES.admin) targetRole = 'admin';
-    if (requestedPath === ROUTES.scout) targetRole = 'scout';
+    if (safeRequestedPath === ROUTES.owner) targetRole = 'owner';
+    if (safeRequestedPath === ROUTES.investor) targetRole = 'investor';
+    if (safeRequestedPath === ROUTES.admin) targetRole = 'admin';
+    if (safeRequestedPath === ROUTES.scout) targetRole = 'scout';
 
-    setTimeout(() => {
+    window.setTimeout(() => {
       onAuthSuccess(targetRole, { email: parsed.data.email });
+      submitLockRef.current = false;
       setIsSubmitting(false);
-      navigate(requestedPath || getDashboardRouteForRole(targetRole), { replace: true });
+      navigate(safeRequestedPath || getDashboardRouteForRole(targetRole), { replace: true });
     }, 250);
   };
 
+  const handleResendFromLogin = async () => {
+    if (isResending || resendCooldown.isCoolingDown || !email.trim()) return;
+    setIsResending(true);
+    setResendStatus(null);
+    try {
+      await resendVerificationEmailLive(email.trim());
+      setResendStatus(
+        'Verification email sent. Please check your inbox and spam folder before signing in.'
+      );
+      resendCooldown.startCooldown();
+    } catch (err: unknown) {
+      setAuthError(
+        normalizeAuthErrorMessage(err, 'Unable to resend verification email right now.')
+      );
+      resendCooldown.startCooldown();
+    } finally {
+      setIsResending(false);
+    }
+  };
+
   const handleGoogleSignIn = async () => {
+    if (isGoogleLoading || isSubmitting) return;
     setAuthError(null);
+    setGoogleNotice(false);
     if (!liveSupabase) {
       setGoogleNotice(true);
       return;
     }
+    setIsGoogleLoading(true);
     try {
-      await signInWithGoogleLive();
+      await signInWithGoogleLive({ nextPath: safeRequestedPath });
     } catch (err: unknown) {
-      setAuthError(err instanceof Error ? err.message : 'Unable to start Google sign-in.');
+      setAuthError(
+        normalizeAuthErrorMessage(err, 'Unable to start Google sign-in. Please try again.')
+      );
+      setIsGoogleLoading(false);
     }
   };
 
@@ -165,14 +272,14 @@ export const LoginPage: React.FC<AuthLoginProps> = ({ currentRole, onAuthSuccess
             </p>
           </header>
 
-          {routeState?.authRequired && (
+          {routeState?.authRequired && safeRequestedPath && (
             <div
               role="status"
               className="rounded-md bg-soft-beige/80 dark:bg-dark-surface-container-low border border-gold-accent/40 px-4 py-3 text-body-sm text-charcoal dark:text-dark-on-surface flex items-start gap-2.5"
             >
               <Lock className="w-4 h-4 text-gold-accent shrink-0 mt-0.5" />
               <span>
-                Please sign in to access <strong className="font-semibold">{routeState.from}</strong>. Private dashboards are protected.
+                Please sign in to access <strong className="font-semibold">{safeRequestedPath}</strong>. Private dashboards are protected.
               </span>
             </div>
           )}
@@ -184,6 +291,16 @@ export const LoginPage: React.FC<AuthLoginProps> = ({ currentRole, onAuthSuccess
             >
               <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
               <span>Your password has been updated. Sign in with your new credentials.</span>
+            </div>
+          )}
+
+          {routeState?.emailVerified && (
+            <div
+              role="status"
+              className="rounded-md bg-success-container border border-success/40 px-4 py-3 text-body-sm text-on-success-container flex items-start gap-2.5"
+            >
+              <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+              <span>Your email address is verified. Sign in to access your workspace.</span>
             </div>
           )}
 
@@ -199,6 +316,7 @@ export const LoginPage: React.FC<AuthLoginProps> = ({ currentRole, onAuthSuccess
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
                 placeholder="name@company.com"
+                disabled={isSubmitting || isGoogleLoading}
                 error={Boolean(fieldErrors.email)}
               />
               {fieldErrors.email && (
@@ -228,6 +346,7 @@ export const LoginPage: React.FC<AuthLoginProps> = ({ currentRole, onAuthSuccess
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   placeholder="Enter your password"
+                  disabled={isSubmitting || isGoogleLoading}
                   error={Boolean(fieldErrors.password)}
                   className="pr-11"
                 />
@@ -250,9 +369,32 @@ export const LoginPage: React.FC<AuthLoginProps> = ({ currentRole, onAuthSuccess
             {authError && (
               <div
                 role="alert"
-                className="rounded-md bg-light-error-container border border-light-error/40 px-4 py-3 text-body-sm text-light-on-error-container"
+                className="rounded-md bg-light-error-container border border-light-error/40 px-4 py-3 text-body-sm text-light-on-error-container flex flex-col gap-2"
               >
-                {authError}
+                <span>{authError}</span>
+                {needsEmailResend && liveSupabase && (
+                  <button
+                    type="button"
+                    disabled={isResending || resendCooldown.isCoolingDown}
+                    onClick={handleResendFromLogin}
+                    className="self-start font-semibold underline disabled:opacity-60 cursor-pointer"
+                  >
+                    {isResending
+                      ? 'Sending verification email...'
+                      : resendCooldown.isCoolingDown
+                      ? `Resend available in ${resendCooldown.secondsLeft}s`
+                      : 'Resend verification email'}
+                  </button>
+                )}
+              </div>
+            )}
+
+            {resendStatus && (
+              <div
+                role="status"
+                className="rounded-md bg-success-container border border-success/40 px-4 py-3 text-body-sm text-on-success-container"
+              >
+                {resendStatus}
               </div>
             )}
 
@@ -275,7 +417,13 @@ export const LoginPage: React.FC<AuthLoginProps> = ({ currentRole, onAuthSuccess
               </div>
             )}
 
-            <Button type="submit" variant="primary" size="lg" disabled={isSubmitting} className="w-full mt-1">
+            <Button
+              type="submit"
+              variant="primary"
+              size="lg"
+              disabled={isSubmitting || isGoogleLoading}
+              className="w-full mt-1"
+            >
               {isSubmitting ? 'Signing In...' : 'Sign In'}
             </Button>
           </form>
@@ -290,16 +438,21 @@ export const LoginPage: React.FC<AuthLoginProps> = ({ currentRole, onAuthSuccess
             type="button"
             variant="secondary"
             size="lg"
+            disabled={isSubmitting || isGoogleLoading}
             onClick={handleGoogleSignIn}
             className="w-full"
           >
-            <GoogleMark />
-            <span>Continue with Google</span>
+            {isGoogleLoading ? (
+              <Loader2 className="w-4 h-4 animate-spin" />
+            ) : (
+              <GoogleMark />
+            )}
+            <span>{isGoogleLoading ? 'Redirecting to Google...' : 'Continue with Google'}</span>
           </Button>
 
           {googleNotice && (
             <p role="status" className="rounded bg-cream dark:bg-dark-surface-container-low border border-light-outline-variant px-3.5 py-2.5 text-body-sm text-light-on-surface-variant">
-              Configure your Supabase keys in Settings &gt; Secrets to enable live Google OAuth sign-in.
+              Google sign-in is unavailable in local preview mode.
             </p>
           )}
 
@@ -318,7 +471,7 @@ export const LoginPage: React.FC<AuthLoginProps> = ({ currentRole, onAuthSuccess
 /* ============================================================================
    2. REGISTER PAGE (/register) — Account Type Selection -> Registration Form
    ============================================================================ */
-export const RegisterPage: React.FC<{ currentRole: AccountRole | null }> = ({ currentRole }) => {
+export const RegisterPage: React.FC<AuthRegisterProps> = ({ currentRole, onAuthSuccess }) => {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const roleParam = searchParams.get('role');
@@ -330,13 +483,24 @@ export const RegisterPage: React.FC<{ currentRole: AccountRole | null }> = ({ cu
   const [fullName, setFullName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
+  const [showConfirmPassword, setShowConfirmPassword] = useState(false);
   const [agreedToTerms, setAgreedToTerms] = useState(false);
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [isGoogleLoading, setIsGoogleLoading] = useState(false);
   const [googleNotice, setGoogleNotice] = useState(false);
+
+  const submitLockRef = useRef(false);
   const liveSupabase = isLiveSupabaseEnabled();
+
+  useEffect(() => {
+    if (currentRole) {
+      navigate(getDashboardRouteForRole(currentRole), { replace: true });
+    }
+  }, [currentRole, navigate]);
 
   const handleSelectAccountType = (type: 'investor' | 'owner') => {
     setAccountType(type);
@@ -345,12 +509,15 @@ export const RegisterPage: React.FC<{ currentRole: AccountRole | null }> = ({ cu
 
   const handleRegisterSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submitLockRef.current || isSubmitting || isGoogleLoading) return;
+
     setGoogleNotice(false);
     setSubmitError(null);
     const parsed = registerSchema.safeParse({
       fullName,
       email,
       password,
+      confirmPassword,
       accountType,
       agreedToTerms,
     });
@@ -366,29 +533,51 @@ export const RegisterPage: React.FC<{ currentRole: AccountRole | null }> = ({ cu
     }
 
     setFieldErrors({});
+    submitLockRef.current = true;
+    setIsSubmitting(true);
 
     if (liveSupabase) {
-      setIsSubmitting(true);
       try {
-        const { needsEmailConfirmation } = await signUpLiveUser({
+        const result = await signUpLiveUser({
           email: parsed.data.email,
           password: parsed.data.password,
           fullName: parsed.data.fullName,
           accountType: parsed.data.accountType,
         });
-        if (!needsEmailConfirmation) {
-          navigate(getDashboardRouteForRole(parsed.data.accountType), { replace: true });
+
+        if (!result.needsEmailConfirmation && result.authProfile) {
+          onAuthSuccess?.(result.authProfile.role, {
+            id: result.authProfile.id,
+            name: result.authProfile.profile.name,
+            email: result.authProfile.profile.email,
+          });
+          navigate(getDashboardRouteForRole(result.authProfile.role), { replace: true });
           return;
         }
+
+        navigate(ROUTES.verifyEmail, {
+          state: {
+            email: parsed.data.email,
+            fullName: parsed.data.fullName,
+            accountType: parsed.data.accountType,
+            possibleExistingAccount: result.possibleExistingAccount,
+          },
+          replace: true,
+        });
+        return;
       } catch (err: unknown) {
-        setSubmitError(err instanceof Error ? err.message : 'Unable to create account.');
-        setIsSubmitting(false);
+        setSubmitError(
+          normalizeAuthErrorMessage(err, 'Unable to create your account. Please try again.')
+        );
         return;
       } finally {
+        submitLockRef.current = false;
         setIsSubmitting(false);
       }
     }
 
+    submitLockRef.current = false;
+    setIsSubmitting(false);
     navigate(ROUTES.verifyEmail, {
       state: {
         email: parsed.data.email,
@@ -399,15 +588,21 @@ export const RegisterPage: React.FC<{ currentRole: AccountRole | null }> = ({ cu
   };
 
   const handleGoogleRegister = async () => {
+    if (isGoogleLoading || isSubmitting) return;
     setSubmitError(null);
+    setGoogleNotice(false);
     if (!liveSupabase) {
       setGoogleNotice(true);
       return;
     }
+    setIsGoogleLoading(true);
     try {
-      await signInWithGoogleLive();
+      await signInWithGoogleLive({ accountType });
     } catch (err: unknown) {
-      setSubmitError(err instanceof Error ? err.message : 'Unable to start Google sign-up.');
+      setSubmitError(
+        normalizeAuthErrorMessage(err, 'Unable to start Google sign-up. Please try again.')
+      );
+      setIsGoogleLoading(false);
     }
   };
 
@@ -515,7 +710,8 @@ export const RegisterPage: React.FC<{ currentRole: AccountRole | null }> = ({ cu
               <button
                 type="button"
                 onClick={() => setStep('account-type')}
-                className="inline-flex items-center gap-1.5 font-body text-label-md text-light-on-surface-variant hover:text-charcoal cursor-pointer"
+                disabled={isSubmitting || isGoogleLoading}
+                className="inline-flex items-center gap-1.5 font-body text-label-md text-light-on-surface-variant hover:text-charcoal cursor-pointer disabled:opacity-50"
               >
                 <ArrowLeft className="w-4 h-4" />
                 <span>Change account type</span>
@@ -546,6 +742,7 @@ export const RegisterPage: React.FC<{ currentRole: AccountRole | null }> = ({ cu
                   value={fullName}
                   onChange={(e) => setFullName(e.target.value)}
                   placeholder="Enter your full name"
+                  disabled={isSubmitting || isGoogleLoading}
                   error={Boolean(fieldErrors.fullName)}
                 />
                 {fieldErrors.fullName && (
@@ -566,6 +763,7 @@ export const RegisterPage: React.FC<{ currentRole: AccountRole | null }> = ({ cu
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
                   placeholder="name@company.com"
+                  disabled={isSubmitting || isGoogleLoading}
                   error={Boolean(fieldErrors.email)}
                 />
                 {fieldErrors.email && (
@@ -587,6 +785,7 @@ export const RegisterPage: React.FC<{ currentRole: AccountRole | null }> = ({ cu
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
                     placeholder="At least 8 characters, 1 uppercase, 1 number"
+                    disabled={isSubmitting || isGoogleLoading}
                     error={Boolean(fieldErrors.password)}
                     className="pr-11"
                   />
@@ -606,11 +805,44 @@ export const RegisterPage: React.FC<{ currentRole: AccountRole | null }> = ({ cu
                 )}
               </div>
 
+              <div className="flex flex-col gap-1.5">
+                <label htmlFor="reg-confirm-password" className="font-body text-label-md text-charcoal dark:text-dark-on-surface">
+                  Confirm Password
+                </label>
+                <div className="relative">
+                  <Input
+                    id="reg-confirm-password"
+                    type={showConfirmPassword ? 'text' : 'password'}
+                    autoComplete="new-password"
+                    value={confirmPassword}
+                    onChange={(e) => setConfirmPassword(e.target.value)}
+                    placeholder="Re-enter your password"
+                    disabled={isSubmitting || isGoogleLoading}
+                    error={Boolean(fieldErrors.confirmPassword)}
+                    className="pr-11"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowConfirmPassword((prev) => !prev)}
+                    aria-label={showConfirmPassword ? 'Hide confirm password' : 'Show confirm password'}
+                    className="absolute right-3 top-1/2 -translate-y-1/2 text-light-on-surface-variant hover:text-charcoal cursor-pointer"
+                  >
+                    {showConfirmPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
+                {fieldErrors.confirmPassword && (
+                  <p role="alert" className="text-body-sm text-light-error">
+                    {fieldErrors.confirmPassword}
+                  </p>
+                )}
+              </div>
+
               <div className="flex flex-col gap-1">
                 <label className="flex items-start gap-2.5 cursor-pointer pt-1">
                   <input
                     type="checkbox"
                     checked={agreedToTerms}
+                    disabled={isSubmitting || isGoogleLoading}
                     onChange={(e) => setAgreedToTerms(e.target.checked)}
                     className="mt-1 rounded border-light-outline-variant text-light-primary focus:ring-light-primary"
                   />
@@ -642,7 +874,13 @@ export const RegisterPage: React.FC<{ currentRole: AccountRole | null }> = ({ cu
                 </div>
               )}
 
-              <Button type="submit" variant="primary" size="lg" disabled={isSubmitting} className="w-full mt-1">
+              <Button
+                type="submit"
+                variant="primary"
+                size="lg"
+                disabled={isSubmitting || isGoogleLoading}
+                className="w-full mt-1"
+              >
                 {isSubmitting ? 'Creating Account...' : 'Create Account'}
               </Button>
             </form>
@@ -657,16 +895,21 @@ export const RegisterPage: React.FC<{ currentRole: AccountRole | null }> = ({ cu
               type="button"
               variant="secondary"
               size="lg"
+              disabled={isSubmitting || isGoogleLoading}
               onClick={handleGoogleRegister}
               className="w-full"
             >
-              <GoogleMark />
-              <span>Continue with Google</span>
+              {isGoogleLoading ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <GoogleMark />
+              )}
+              <span>{isGoogleLoading ? 'Redirecting to Google...' : 'Continue with Google'}</span>
             </Button>
 
             {googleNotice && (
               <p role="status" className="rounded bg-cream dark:bg-dark-surface-container-low border border-light-outline-variant px-3.5 py-2.5 text-body-sm text-light-on-surface-variant">
-                Configure your Supabase keys in Settings &gt; Secrets to enable live Google OAuth registration.
+                Google registration is unavailable in local preview mode.
               </p>
             )}
 
@@ -690,6 +933,39 @@ export const ForgotPasswordPage: React.FC<{ currentRole: AccountRole | null }> =
   const [email, setEmail] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [submitted, setSubmitted] = useState(false);
+  const [isSubmitting, setIsSubmitting] = useState(false);
+
+  const submitLockRef = useRef(false);
+  const cooldown = useCooldownTimer(0);
+
+  const sendResetEmail = async (targetEmail: string) => {
+    if (submitLockRef.current || isSubmitting || cooldown.isCoolingDown) return;
+
+    submitLockRef.current = true;
+    setIsSubmitting(true);
+    setError(null);
+
+    try {
+      if (isLiveSupabaseEnabled()) {
+        await requestPasswordResetLive(targetEmail);
+      }
+      setSubmitted(true);
+      cooldown.startCooldown();
+    } catch (err: unknown) {
+      setError(
+        normalizeAuthErrorMessage(
+          err,
+          'Unable to send password reset instructions right now. Please try again later.'
+        )
+      );
+      if (err instanceof AuthActionError && err.isRateLimited) {
+        cooldown.startCooldown();
+      }
+    } finally {
+      submitLockRef.current = false;
+      setIsSubmitting(false);
+    }
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -698,16 +974,7 @@ export const ForgotPasswordPage: React.FC<{ currentRole: AccountRole | null }> =
       setError(parsed.error.issues[0]?.message ?? 'Enter a valid email address.');
       return;
     }
-    setError(null);
-    if (isLiveSupabaseEnabled()) {
-      try {
-        await requestPasswordResetLive(parsed.data.email);
-      } catch (err: unknown) {
-        setError(err instanceof Error ? err.message : 'Unable to send password reset email.');
-        return;
-      }
-    }
-    setSubmitted(true);
+    await sendResetEmail(parsed.data.email);
   };
 
   return (
@@ -723,7 +990,7 @@ export const ForgotPasswordPage: React.FC<{ currentRole: AccountRole | null }> =
               Reset Your Password
             </h1>
             <p className="font-body text-body-md text-light-on-surface-variant dark:text-dark-on-surface-variant">
-              Enter your registered email address and we will send instructions to reset your password.
+              Enter your registered email address and we will send a secure link to set a new password.
             </p>
           </header>
 
@@ -735,14 +1002,37 @@ export const ForgotPasswordPage: React.FC<{ currentRole: AccountRole | null }> =
               >
                 <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
                 <span>
-                  If an account matches <strong>{email}</strong>, password reset instructions have been sent.
+                  If an account matches <strong>{email}</strong>, password reset instructions have been sent. Open the link in your email to choose a new password.
                 </span>
               </div>
-              <Link to={ROUTES.resetPassword} className="block">
-                <Button variant="primary" size="lg" className="w-full">
-                  Continue to Set New Password
-                </Button>
-              </Link>
+
+              {error && (
+                <div
+                  role="alert"
+                  className="rounded-md bg-light-error-container border border-light-error/40 px-4 py-3 text-body-sm text-light-on-error-container"
+                >
+                  {error}
+                </div>
+              )}
+
+              <Button
+                type="button"
+                variant="secondary"
+                size="lg"
+                disabled={isSubmitting || cooldown.isCoolingDown}
+                onClick={() => void sendResetEmail(email)}
+                className="w-full"
+              >
+                <RefreshCw className="w-4 h-4" />
+                <span>
+                  {isSubmitting
+                    ? 'Sending...'
+                    : cooldown.isCoolingDown
+                    ? `Resend Available in ${cooldown.secondsLeft}s`
+                    : 'Send Reset Email Again'}
+                </span>
+              </Button>
+
               <Link to={ROUTES.login} className="text-center font-body text-body-sm text-light-primary hover:underline">
                 Return to Sign In
               </Link>
@@ -760,6 +1050,7 @@ export const ForgotPasswordPage: React.FC<{ currentRole: AccountRole | null }> =
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
                   placeholder="name@company.com"
+                  disabled={isSubmitting}
                   error={Boolean(error)}
                 />
                 {error && (
@@ -769,8 +1060,18 @@ export const ForgotPasswordPage: React.FC<{ currentRole: AccountRole | null }> =
                 )}
               </div>
 
-              <Button type="submit" variant="primary" size="lg" className="w-full">
-                Send Reset Link
+              <Button
+                type="submit"
+                variant="primary"
+                size="lg"
+                disabled={isSubmitting || cooldown.isCoolingDown}
+                className="w-full"
+              >
+                {isSubmitting
+                  ? 'Sending Reset Link...'
+                  : cooldown.isCoolingDown
+                  ? `Please Wait (${cooldown.secondsLeft}s)`
+                  : 'Send Reset Link'}
               </Button>
 
               <Link
@@ -793,12 +1094,129 @@ export const ForgotPasswordPage: React.FC<{ currentRole: AccountRole | null }> =
    ============================================================================ */
 export const ResetPasswordPage: React.FC<{ currentRole: AccountRole | null }> = ({ currentRole }) => {
   const navigate = useNavigate();
+  const location = useLocation();
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
+  const [showConfirmPassword, setShowConfirmPassword] = useState(false);
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
+  const [submitError, setSubmitError] = useState<string | null>(null);
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const [recoveryState, setRecoveryState] = useState<'checking' | 'ready' | 'invalid'>(
+    isLiveSupabaseEnabled() ? 'checking' : 'ready'
+  );
+  const [recoveryMessage, setRecoveryMessage] = useState<string | null>(null);
+
+  const submitLockRef = useRef(false);
+
+  useEffect(() => {
+    if (!isLiveSupabaseEnabled()) {
+      setRecoveryState('ready');
+      return;
+    }
+
+    let active = true;
+    let unsubscribe: (() => void) | null = null;
+
+    const verifyRecoverySession = async () => {
+      const parsed = parseOAuthCallbackParams(location.search, location.hash);
+      if (parsed.errorCode || parsed.errorDescription) {
+        if (!active) return;
+        setRecoveryMessage(
+          normalizeAuthErrorMessage(
+            {
+              code: parsed.errorCode ?? '',
+              message: parsed.errorDescription ?? parsed.errorCode ?? '',
+            },
+            'This password reset link is invalid or has expired.'
+          )
+        );
+        setRecoveryState('invalid');
+        return;
+      }
+
+      const client = await initSupabaseBrowserClient();
+      if (!client || !active) {
+        if (active) setRecoveryState('invalid');
+        return;
+      }
+
+      const { data: authSub } = client.auth.onAuthStateChange((event, session) => {
+        if (!active) return;
+        if (event === 'PASSWORD_RECOVERY' || session) {
+          setRecoveryState('ready');
+        }
+      });
+      unsubscribe = () => authSub.subscription.unsubscribe();
+
+      try {
+        if (parsed.code) {
+          const { data: existing } = await client.auth.getSession();
+          if (!existing.session) {
+            const { error } = await client.auth.exchangeCodeForSession(parsed.code);
+            if (error && active) {
+              setRecoveryMessage(
+                normalizeAuthErrorMessage(
+                  error,
+                  'This password reset link has expired or was already used.'
+                )
+              );
+              setRecoveryState('invalid');
+              return;
+            }
+          }
+        } else if (parsed.accessToken && parsed.refreshToken) {
+          const { error } = await client.auth.setSession({
+            access_token: parsed.accessToken,
+            refresh_token: parsed.refreshToken,
+          });
+          if (error && active) {
+            setRecoveryMessage(
+              normalizeAuthErrorMessage(
+                error,
+                'This password reset link has expired or was already used.'
+              )
+            );
+            setRecoveryState('invalid');
+            return;
+          }
+        }
+
+        const { data: sessionData } = await client.auth.getSession();
+        if (!active) return;
+        if (sessionData.session) {
+          setRecoveryState('ready');
+        } else {
+          setRecoveryMessage(
+            'Your password reset link is missing or has expired. Please request a fresh reset link.'
+          );
+          setRecoveryState('invalid');
+        }
+      } catch (err: unknown) {
+        if (!active) return;
+        setRecoveryMessage(
+          normalizeAuthErrorMessage(
+            err,
+            'Your password reset link could not be verified. Please request a new link.'
+          )
+        );
+        setRecoveryState('invalid');
+      }
+    };
+
+    void verifyRecoverySession();
+
+    return () => {
+      active = false;
+      if (unsubscribe) unsubscribe();
+    };
+  }, [location.search, location.hash]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submitLockRef.current || isSubmitting) return;
+
+    setSubmitError(null);
     const parsed = resetPasswordSchema.safeParse({ password, confirmPassword });
     if (!parsed.success) {
       const errors: Record<string, string> = {};
@@ -811,17 +1229,23 @@ export const ResetPasswordPage: React.FC<{ currentRole: AccountRole | null }> = 
     }
 
     setFieldErrors({});
-    if (isLiveSupabaseEnabled()) {
-      try {
+    submitLockRef.current = true;
+    setIsSubmitting(true);
+
+    try {
+      if (isLiveSupabaseEnabled()) {
         await updatePasswordLive(parsed.data.password);
-      } catch (err: unknown) {
-        setFieldErrors({
-          password: err instanceof Error ? err.message : 'Unable to update password.',
-        });
-        return;
+        await signOutLiveUser();
       }
+      navigate(ROUTES.login, { state: { resetSuccess: true }, replace: true });
+    } catch (err: unknown) {
+      setSubmitError(
+        normalizeAuthErrorMessage(err, 'Unable to update your password. Please try again.')
+      );
+    } finally {
+      submitLockRef.current = false;
+      setIsSubmitting(false);
     }
-    navigate(ROUTES.login, { state: { resetSuccess: true }, replace: true });
   };
 
   return (
@@ -829,63 +1253,130 @@ export const ResetPasswordPage: React.FC<{ currentRole: AccountRole | null }> = 
       <main className="flex-1 flex items-center justify-center px-6 py-12 md:py-16">
         <div className="max-w-md w-full bg-white dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant rounded-lg p-8 md:p-10 shadow-sm flex flex-col gap-6">
           <div className="w-12 h-12 rounded-full bg-soft-beige dark:bg-dark-surface-container-low text-gold-accent flex items-center justify-center mx-auto">
-            <ShieldCheck className="w-6 h-6" />
+            {recoveryState === 'checking' ? (
+              <Loader2 className="w-6 h-6 animate-spin" />
+            ) : recoveryState === 'invalid' ? (
+              <AlertCircle className="w-6 h-6 text-light-error" />
+            ) : (
+              <ShieldCheck className="w-6 h-6" />
+            )}
           </div>
 
           <header className="text-center flex flex-col gap-2">
             <h1 className="font-headline text-headline-md text-charcoal dark:text-dark-on-surface">
-              Create New Password
+              {recoveryState === 'checking'
+                ? 'Verifying Reset Link'
+                : recoveryState === 'invalid'
+                ? 'Reset Link Expired'
+                : 'Create New Password'}
             </h1>
             <p className="font-body text-body-md text-light-on-surface-variant dark:text-dark-on-surface-variant">
-              Choose a strong password with at least 8 characters, one uppercase letter, and one number.
+              {recoveryState === 'checking'
+                ? 'Please wait while we verify your password recovery session...'
+                : recoveryState === 'invalid'
+                ? recoveryMessage ||
+                  'Your password reset link is invalid or expired. Request a new link to continue.'
+                : 'Choose a strong password with at least 8 characters, one uppercase letter, and one number.'}
             </p>
           </header>
 
-          <form onSubmit={handleSubmit} noValidate className="flex flex-col gap-4">
-            <div className="flex flex-col gap-1.5">
-              <label htmlFor="reset-password" className="font-body text-label-md text-charcoal dark:text-dark-on-surface">
-                New Password
-              </label>
-              <Input
-                id="reset-password"
-                type="password"
-                autoComplete="new-password"
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                placeholder="Enter new password"
-                error={Boolean(fieldErrors.password)}
-              />
-              {fieldErrors.password && (
-                <p role="alert" className="text-body-sm text-light-error">
-                  {fieldErrors.password}
-                </p>
-              )}
+          {recoveryState === 'invalid' ? (
+            <div className="flex flex-col gap-3">
+              <Link to={ROUTES.forgotPassword} className="block">
+                <Button variant="primary" size="lg" className="w-full">
+                  Request New Reset Link
+                </Button>
+              </Link>
+              <Link to={ROUTES.login} className="text-center font-body text-body-sm text-light-primary hover:underline">
+                Return to Sign In
+              </Link>
             </div>
+          ) : recoveryState === 'ready' ? (
+            <form onSubmit={handleSubmit} noValidate className="flex flex-col gap-4">
+              <div className="flex flex-col gap-1.5">
+                <label htmlFor="reset-password" className="font-body text-label-md text-charcoal dark:text-dark-on-surface">
+                  New Password
+                </label>
+                <div className="relative">
+                  <Input
+                    id="reset-password"
+                    type={showPassword ? 'text' : 'password'}
+                    autoComplete="new-password"
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    placeholder="Enter new password"
+                    disabled={isSubmitting}
+                    error={Boolean(fieldErrors.password)}
+                    className="pr-11"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPassword((prev) => !prev)}
+                    aria-label={showPassword ? 'Hide password' : 'Show password'}
+                    className="absolute right-3 top-1/2 -translate-y-1/2 text-light-on-surface-variant hover:text-charcoal cursor-pointer"
+                  >
+                    {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
+                {fieldErrors.password && (
+                  <p role="alert" className="text-body-sm text-light-error">
+                    {fieldErrors.password}
+                  </p>
+                )}
+              </div>
 
-            <div className="flex flex-col gap-1.5">
-              <label htmlFor="reset-confirm" className="font-body text-label-md text-charcoal dark:text-dark-on-surface">
-                Confirm New Password
-              </label>
-              <Input
-                id="reset-confirm"
-                type="password"
-                autoComplete="new-password"
-                value={confirmPassword}
-                onChange={(e) => setConfirmPassword(e.target.value)}
-                placeholder="Re-enter new password"
-                error={Boolean(fieldErrors.confirmPassword)}
-              />
-              {fieldErrors.confirmPassword && (
-                <p role="alert" className="text-body-sm text-light-error">
-                  {fieldErrors.confirmPassword}
-                </p>
+              <div className="flex flex-col gap-1.5">
+                <label htmlFor="reset-confirm" className="font-body text-label-md text-charcoal dark:text-dark-on-surface">
+                  Confirm New Password
+                </label>
+                <div className="relative">
+                  <Input
+                    id="reset-confirm"
+                    type={showConfirmPassword ? 'text' : 'password'}
+                    autoComplete="new-password"
+                    value={confirmPassword}
+                    onChange={(e) => setConfirmPassword(e.target.value)}
+                    placeholder="Re-enter new password"
+                    disabled={isSubmitting}
+                    error={Boolean(fieldErrors.confirmPassword)}
+                    className="pr-11"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowConfirmPassword((prev) => !prev)}
+                    aria-label={showConfirmPassword ? 'Hide confirm password' : 'Show confirm password'}
+                    className="absolute right-3 top-1/2 -translate-y-1/2 text-light-on-surface-variant hover:text-charcoal cursor-pointer"
+                  >
+                    {showConfirmPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
+                {fieldErrors.confirmPassword && (
+                  <p role="alert" className="text-body-sm text-light-error">
+                    {fieldErrors.confirmPassword}
+                  </p>
+                )}
+              </div>
+
+              {submitError && (
+                <div
+                  role="alert"
+                  className="rounded-md bg-light-error-container border border-light-error/40 px-4 py-3 text-body-sm text-light-on-error-container"
+                >
+                  {submitError}
+                </div>
               )}
-            </div>
 
-            <Button type="submit" variant="primary" size="lg" className="w-full mt-1">
-              Update Password
-            </Button>
-          </form>
+              <Button
+                type="submit"
+                variant="primary"
+                size="lg"
+                disabled={isSubmitting}
+                className="w-full mt-1"
+              >
+                {isSubmitting ? 'Updating Password...' : 'Update Password'}
+              </Button>
+            </form>
+          ) : null}
         </div>
       </main>
     </PublicLayout>
@@ -897,21 +1388,49 @@ export const ResetPasswordPage: React.FC<{ currentRole: AccountRole | null }> = 
    ============================================================================ */
 export const VerifyEmailPage: React.FC<{ currentRole: AccountRole | null }> = ({ currentRole }) => {
   const location = useLocation();
-  const state = (location.state as { email?: string; fullName?: string; accountType?: 'investor' | 'owner' } | null) ?? null;
+  const state =
+    (location.state as {
+      email?: string;
+      fullName?: string;
+      accountType?: 'investor' | 'owner';
+      possibleExistingAccount?: boolean;
+    } | null) ?? null;
+
+  const [emailInput, setEmailInput] = useState(state?.email ?? '');
   const [resent, setResent] = useState(false);
   const [resendError, setResendError] = useState<string | null>(null);
+  const [isResending, setIsResending] = useState(false);
+
+  const cooldown = useCooldownTimer(state?.email ? RESEND_COOLDOWN_SECONDS : 0);
+  const targetEmail = (state?.email || emailInput).trim();
 
   const handleResend = async () => {
-    setResendError(null);
-    if (isLiveSupabaseEnabled() && state?.email) {
-      try {
-        await resendVerificationEmailLive(state.email);
-      } catch (err: unknown) {
-        setResendError(err instanceof Error ? err.message : 'Unable to resend verification email.');
-        return;
-      }
+    if (isResending || cooldown.isCoolingDown) return;
+    if (!targetEmail || !targetEmail.includes('@')) {
+      setResendError('Enter the email address you registered with to resend the verification link.');
+      return;
     }
-    setResent(true);
+
+    setResendError(null);
+    setResent(false);
+    setIsResending(true);
+
+    try {
+      if (isLiveSupabaseEnabled()) {
+        await resendVerificationEmailLive(targetEmail);
+      }
+      setResent(true);
+      cooldown.startCooldown();
+    } catch (err: unknown) {
+      setResendError(
+        normalizeAuthErrorMessage(err, 'Unable to resend verification email right now.')
+      );
+      if (err instanceof AuthActionError && err.isRateLimited) {
+        cooldown.startCooldown();
+      }
+    } finally {
+      setIsResending(false);
+    }
   };
 
   return (
@@ -929,7 +1448,8 @@ export const VerifyEmailPage: React.FC<{ currentRole: AccountRole | null }> = ({
             <p className="font-body text-body-md text-light-on-surface-variant dark:text-dark-on-surface-variant leading-relaxed">
               {state?.email ? (
                 <>
-                  We have prepared a verification link for <strong className="text-charcoal dark:text-dark-on-surface">{state.email}</strong>. Confirm your inbox to activate your{' '}
+                  We have sent a verification link to{' '}
+                  <strong className="text-charcoal dark:text-dark-on-surface">{state.email}</strong>. Open the link in your inbox (or spam folder) to activate your{' '}
                   {state.accountType === 'owner' ? 'Opportunity Owner' : 'Investor'} account.
                 </>
               ) : (
@@ -938,10 +1458,35 @@ export const VerifyEmailPage: React.FC<{ currentRole: AccountRole | null }> = ({
             </p>
           </header>
 
+          {state?.possibleExistingAccount && (
+            <div
+              role="status"
+              className="w-full rounded-md bg-soft-beige/80 dark:bg-dark-surface-container-low border border-gold-accent/40 px-4 py-3 text-body-sm text-charcoal dark:text-dark-on-surface text-left"
+            >
+              If you already registered with this email address earlier, try signing in or resetting your password instead of requesting another verification email.
+            </div>
+          )}
+
+          {!state?.email && (
+            <div className="w-full text-left flex flex-col gap-1.5">
+              <label htmlFor="verify-email-input" className="font-body text-label-md text-charcoal dark:text-dark-on-surface">
+                Email Address
+              </label>
+              <Input
+                id="verify-email-input"
+                type="email"
+                value={emailInput}
+                onChange={(e) => setEmailInput(e.target.value)}
+                placeholder="name@company.com"
+                disabled={isResending}
+              />
+            </div>
+          )}
+
           {resendError && (
             <div
               role="alert"
-              className="w-full rounded-md bg-light-error-container border border-light-error/40 px-4 py-3 text-body-sm text-light-on-error-container"
+              className="w-full rounded-md bg-light-error-container border border-light-error/40 px-4 py-3 text-body-sm text-light-on-error-container text-left"
             >
               {resendError}
             </div>
@@ -952,7 +1497,7 @@ export const VerifyEmailPage: React.FC<{ currentRole: AccountRole | null }> = ({
               role="status"
               className="w-full rounded-md bg-success-container border border-success/40 px-4 py-3 text-body-sm text-on-success-container"
             >
-              A fresh verification email has been queued.
+              A fresh verification email has been sent. Please allow a minute for delivery.
             </div>
           )}
 
@@ -961,11 +1506,18 @@ export const VerifyEmailPage: React.FC<{ currentRole: AccountRole | null }> = ({
               type="button"
               variant="secondary"
               size="lg"
+              disabled={isResending || cooldown.isCoolingDown}
               onClick={handleResend}
               className="w-full"
             >
-              <RefreshCw className="w-4 h-4" />
-              <span>Resend Verification Email</span>
+              <RefreshCw className={`w-4 h-4 ${isResending ? 'animate-spin' : ''}`} />
+              <span>
+                {isResending
+                  ? 'Sending Verification Email...'
+                  : cooldown.isCoolingDown
+                  ? `Resend Available in ${cooldown.secondsLeft}s`
+                  : 'Resend Verification Email'}
+              </span>
             </Button>
 
             <Link to={ROUTES.login} className="block">
@@ -974,6 +1526,106 @@ export const VerifyEmailPage: React.FC<{ currentRole: AccountRole | null }> = ({
               </Button>
             </Link>
           </div>
+        </div>
+      </main>
+    </PublicLayout>
+  );
+};
+
+/* ============================================================================
+   6. OAUTH & EMAIL VERIFICATION CALLBACK PAGE (/auth/callback)
+   ============================================================================ */
+export const AuthCallbackPage: React.FC<AuthLoginProps> = ({ currentRole, onAuthSuccess }) => {
+  const navigate = useNavigate();
+  const location = useLocation();
+  const [status, setStatus] = useState<'processing' | 'error' | 'cancelled'>('processing');
+  const [message, setMessage] = useState<string>('Completing secure sign-in...');
+  const handledKeyRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    const callbackKey = `${location.search}|${location.hash}`;
+    if (handledKeyRef.current === callbackKey) return;
+    handledKeyRef.current = callbackKey;
+
+    let active = true;
+
+    const finalize = async () => {
+      if (!isLiveSupabaseEnabled()) {
+        if (active) {
+          navigate(ROUTES.login, { replace: true });
+        }
+        return;
+      }
+
+      const result = await completeOAuthCallbackLive(location.search, location.hash);
+      if (!active) return;
+
+      if (result.status === 'authenticated') {
+        onAuthSuccess(result.authProfile.role, {
+          id: result.authProfile.id,
+          name: result.authProfile.profile.name,
+          email: result.authProfile.profile.email,
+        });
+        const target = result.nextPath || getDashboardRouteForRole(result.authProfile.role);
+        navigate(target, { replace: true });
+        return;
+      }
+
+      if (result.status === 'recovery') {
+        navigate(result.nextPath, { replace: true });
+        return;
+      }
+
+      setStatus(result.status);
+      setMessage(result.message);
+    };
+
+    void finalize();
+
+    return () => {
+      active = false;
+    };
+  }, [location.search, location.hash, navigate, onAuthSuccess]);
+
+  return (
+    <PublicLayout currentRole={currentRole} minimalHeader>
+      <main className="flex-1 flex items-center justify-center px-6 py-16">
+        <div className="max-w-md w-full bg-white dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant rounded-lg p-8 md:p-10 shadow-sm flex flex-col items-center text-center gap-6">
+          <div className="w-14 h-14 rounded-full bg-soft-beige dark:bg-dark-surface-container-low text-gold-accent flex items-center justify-center">
+            {status === 'processing' ? (
+              <Loader2 className="w-7 h-7 animate-spin" />
+            ) : (
+              <AlertCircle className="w-7 h-7 text-light-error" />
+            )}
+          </div>
+
+          <header className="flex flex-col gap-2">
+            <h1 className="font-headline text-headline-md text-charcoal dark:text-dark-on-surface">
+              {status === 'processing'
+                ? 'Completing Sign-In'
+                : status === 'cancelled'
+                ? 'Sign-In Cancelled'
+                : 'Authentication Issue'}
+            </h1>
+            <p className="font-body text-body-md text-light-on-surface-variant dark:text-dark-on-surface-variant leading-relaxed">
+              {message}
+            </p>
+          </header>
+
+          {status !== 'processing' && (
+            <div className="w-full flex flex-col gap-3">
+              <Link to={ROUTES.login} className="block">
+                <Button variant="primary" size="lg" className="w-full">
+                  Return to Sign In
+                </Button>
+              </Link>
+              <Link to={ROUTES.register} className="block">
+                <Button variant="outline" size="lg" className="w-full">
+                  Create an Account
+                </Button>
+              </Link>
+            </div>
+          )}
         </div>
       </main>
     </PublicLayout>

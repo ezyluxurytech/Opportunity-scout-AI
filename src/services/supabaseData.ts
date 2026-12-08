@@ -3,13 +3,18 @@ import type {
   Database,
   DbAccountRole,
   DbAccountStatus,
+  DbDocumentAccessLevel,
   DbInterestStatus,
   DbOpportunityStatus,
   DbSubscriptionPlan,
   DbVerificationState,
   Json,
 } from '../lib/supabase/database.types';
-import { getBearerAuthHeaders, getSupabaseBrowserClient } from '../lib/supabase/client';
+import {
+  getBearerAuthHeaders,
+  getSupabaseBrowserClient,
+  initSupabaseBrowserClient,
+} from '../lib/supabase/client';
 import { STORAGE_BUCKETS } from '../lib/rbac';
 import { IMAGES } from '../data/seed';
 import type {
@@ -21,6 +26,7 @@ import type {
   Opportunity,
   OpportunityDocument,
   PlatformUser,
+  UserNotification,
   UserProfile,
   VerificationStatus,
 } from '../types';
@@ -32,11 +38,292 @@ export interface LiveAuthProfile {
   profile: UserProfile;
 }
 
+export class AuthActionError extends Error {
+  readonly code?: string;
+  readonly isRateLimited: boolean;
+  readonly isEmailNotConfirmed: boolean;
+
+  constructor(
+    message: string,
+    options?: { code?: string; isRateLimited?: boolean; isEmailNotConfirmed?: boolean }
+  ) {
+    super(message);
+    this.name = 'AuthActionError';
+    this.code = options?.code;
+    this.isRateLimited = Boolean(options?.isRateLimited);
+    this.isEmailNotConfirmed = Boolean(options?.isEmailNotConfirmed);
+  }
+}
+
+export interface ParsedOAuthCallbackParams {
+  code: string | null;
+  accessToken: string | null;
+  refreshToken: string | null;
+  type: string | null;
+  errorCode: string | null;
+  errorDescription: string | null;
+  isCancelled: boolean;
+}
+
+export type OAuthCallbackResult =
+  | {
+      status: 'authenticated';
+      authProfile: LiveAuthProfile;
+      nextPath: string | null;
+      roleOnboardingApplied?: boolean;
+    }
+  | {
+      status: 'recovery';
+      nextPath: string;
+    }
+  | {
+      status: 'cancelled';
+      message: string;
+    }
+  | {
+      status: 'error';
+      message: string;
+    };
+
 const UUID_REGEX =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
+const PENDING_OAUTH_STORAGE_KEY = 'opportunityscout_pending_oauth_v1';
+
+const AUTH_LOOP_PATHS = new Set([
+  '/login',
+  '/register',
+  '/forgot-password',
+  '/reset-password',
+  '/verify-email',
+  '/auth/callback',
+]);
+
+const inFlightCodeExchanges = new Map<string, Promise<void>>();
+
 export function isUuid(value: string): boolean {
   return UUID_REGEX.test(value);
+}
+
+/* ============================================================================
+   0. PURE AUTH ERROR NORMALIZATION, CALLBACK PARSING & STORAGE HELPERS
+   ============================================================================ */
+
+function extractErrorDetails(err: unknown): { message: string; code: string } {
+  if (!err) return { message: '', code: '' };
+  if (typeof err === 'string') return { message: err, code: '' };
+  if (typeof err === 'object') {
+    const record = err as Record<string, unknown>;
+    const message = typeof record.message === 'string' ? record.message : '';
+    const code = typeof record.code === 'string' ? record.code : '';
+    return { message, code };
+  }
+  return { message: '', code: '' };
+}
+
+export function isEmailRateLimitError(err: unknown): boolean {
+  const { message, code } = extractErrorDetails(err);
+  const lower = `${code} ${message}`.toLowerCase();
+  return (
+    lower.includes('over_email_send_rate_limit') ||
+    lower.includes('email rate limit') ||
+    lower.includes('email limit exceeded') ||
+    lower.includes('for security purposes, you can only request this after') ||
+    lower.includes('rate limit exceeded') ||
+    lower.includes('too many requests')
+  );
+}
+
+export function isEmailNotConfirmedError(err: unknown): boolean {
+  const { message, code } = extractErrorDetails(err);
+  const lower = `${code} ${message}`.toLowerCase();
+  return lower.includes('email_not_confirmed') || lower.includes('email not confirmed');
+}
+
+export function normalizeAuthErrorMessage(
+  err: unknown,
+  fallback = 'Authentication failed. Please try again.'
+): string {
+  const { message, code } = extractErrorDetails(err);
+  const lower = `${code} ${message}`.toLowerCase();
+
+  if (!lower.trim()) return fallback;
+
+  if (isEmailRateLimitError(err)) {
+    return 'Email sending is temporarily rate-limited. Please wait a few minutes before requesting another email, or check your inbox and spam folder for a link already sent.';
+  }
+
+  if (isEmailNotConfirmedError(err)) {
+    return 'Please verify your email address before signing in. Check your inbox or request a fresh verification link below.';
+  }
+
+  if (
+    lower.includes('invalid login credentials') ||
+    lower.includes('invalid_credentials')
+  ) {
+    return 'Incorrect email address or password. Please check your credentials and try again.';
+  }
+
+  if (
+    lower.includes('user already registered') ||
+    lower.includes('user_already_exists') ||
+    lower.includes('already been registered')
+  ) {
+    return 'An account with this email address already exists. Please sign in or reset your password.';
+  }
+
+  if (
+    lower.includes('unsupported provider') ||
+    lower.includes('provider is not enabled')
+  ) {
+    return 'Google sign-in is not yet enabled on the authentication service. Please sign in with email and password, or contact the administrator to enable Google OAuth.';
+  }
+
+  if (
+    lower.includes('access_denied') ||
+    lower.includes('cancelled') ||
+    lower.includes('canceled')
+  ) {
+    return 'Google sign-in was cancelled. You can try again or sign in with your email and password.';
+  }
+
+  if (
+    lower.includes('otp_expired') ||
+    lower.includes('expired') ||
+    lower.includes('invalid_grant') ||
+    lower.includes('bad_oauth_state') ||
+    lower.includes('flow_state_not_found') ||
+    lower.includes('code verifier')
+  ) {
+    return 'This verification or sign-in link has expired or was already used. Please request a new link or sign in again.';
+  }
+
+  if (lower.includes('same_password') || lower.includes('different from the old password')) {
+    return 'Your new password must be different from your previous password.';
+  }
+
+  if (lower.includes('weak_password') || lower.includes('password should be at least')) {
+    return 'Please choose a stronger password with at least 8 characters, including an uppercase letter and a number.';
+  }
+
+  if (lower.includes('suspended')) {
+    return 'Your account has been suspended. Please contact platform administration.';
+  }
+
+  return message || fallback;
+}
+
+function toAuthActionError(err: unknown, fallback: string): AuthActionError {
+  if (err instanceof AuthActionError) return err;
+  const { code } = extractErrorDetails(err);
+  return new AuthActionError(normalizeAuthErrorMessage(err, fallback), {
+    code: code || undefined,
+    isRateLimited: isEmailRateLimitError(err),
+    isEmailNotConfirmed: isEmailNotConfirmedError(err),
+  });
+}
+
+export function sanitizePostAuthRedirectPath(rawPath: string | null | undefined): string | null {
+  if (!rawPath || typeof rawPath !== 'string') return null;
+  const trimmed = rawPath.trim();
+  if (!trimmed.startsWith('/')) return null;
+  // Block protocol-relative URLs (//evil.com), backslashes, and control characters
+  if (trimmed.startsWith('//') || trimmed.includes('\\') || /[\r\n\0]/.test(trimmed)) {
+    return null;
+  }
+  const pathOnly = trimmed.split('?')[0].split('#')[0];
+  if (AUTH_LOOP_PATHS.has(pathOnly)) {
+    return null;
+  }
+  return trimmed;
+}
+
+export function parseOAuthCallbackParams(search: string, hash: string): ParsedOAuthCallbackParams {
+  const queryParams = new URLSearchParams(search.startsWith('?') ? search.slice(1) : search);
+  const cleanHash = hash.startsWith('#') ? hash.slice(1) : hash;
+  const hashParams = new URLSearchParams(cleanHash);
+
+  const code = queryParams.get('code') || hashParams.get('code');
+  const accessToken = hashParams.get('access_token') || queryParams.get('access_token');
+  const refreshToken = hashParams.get('refresh_token') || queryParams.get('refresh_token');
+  const type = queryParams.get('type') || hashParams.get('type');
+  const errorCode =
+    queryParams.get('error_code') ||
+    queryParams.get('error') ||
+    hashParams.get('error_code') ||
+    hashParams.get('error');
+  const errorDescription =
+    queryParams.get('error_description') || hashParams.get('error_description');
+
+  const combinedErr = `${errorCode ?? ''} ${errorDescription ?? ''}`.toLowerCase();
+  const isCancelled =
+    Boolean(errorCode) &&
+    (combinedErr.includes('access_denied') ||
+      combinedErr.includes('cancel') ||
+      combinedErr.includes('user_denied'));
+
+  return {
+    code,
+    accessToken,
+    refreshToken,
+    type,
+    errorCode,
+    errorDescription,
+    isCancelled,
+  };
+}
+
+export function sanitizeStorageFileName(fileName: string): string {
+  const base = fileName.split(/[\\/]/).pop() ?? 'file';
+  const cleaned = base
+    .replace(/\.\.+/g, '.')
+    .replace(/[^a-zA-Z0-9._-]/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 120);
+  return cleaned || 'attachment';
+}
+
+export function savePendingOAuthIntent(intent: {
+  accountType?: 'investor' | 'owner';
+  nextPath?: string | null;
+}): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const safeNext = sanitizePostAuthRedirectPath(intent.nextPath);
+    const payload: { accountType?: 'investor' | 'owner'; nextPath?: string } = {};
+    if (intent.accountType === 'investor' || intent.accountType === 'owner') {
+      payload.accountType = intent.accountType;
+    }
+    if (safeNext) {
+      payload.nextPath = safeNext;
+    }
+    window.sessionStorage.setItem(PENDING_OAUTH_STORAGE_KEY, JSON.stringify(payload));
+  } catch {
+    // Ignore storage unavailability (e.g., strict privacy mode)
+  }
+}
+
+export function consumePendingOAuthIntent(): {
+  accountType?: 'investor' | 'owner';
+  nextPath?: string | null;
+} | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.sessionStorage.getItem(PENDING_OAUTH_STORAGE_KEY);
+    window.sessionStorage.removeItem(PENDING_OAUTH_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    const accountType =
+      parsed.accountType === 'owner' || parsed.accountType === 'investor'
+        ? parsed.accountType
+        : undefined;
+    const nextPath = sanitizePostAuthRedirectPath(
+      typeof parsed.nextPath === 'string' ? parsed.nextPath : null
+    );
+    return { accountType, nextPath };
+  } catch {
+    return null;
+  }
 }
 
 function formatPlanLabel(plan: DbSubscriptionPlan | undefined): UserProfile['plan'] {
@@ -94,71 +381,112 @@ function parseJsonStringArray(value: Json | null | undefined): string[] {
 
 function parseMetrics(value: Json | null | undefined): { label: string; value: string }[] {
   if (!Array.isArray(value)) return [];
-  return value
-    .filter(
-      (item): item is { label: string; value: string } =>
-        Boolean(item) &&
-        typeof item === 'object' &&
-        !Array.isArray(item) &&
-        typeof (item as Record<string, unknown>).label === 'string' &&
-        typeof (item as Record<string, unknown>).value === 'string'
-    );
+  return value.filter(
+    (item): item is { label: string; value: string } =>
+      Boolean(item) &&
+      typeof item === 'object' &&
+      !Array.isArray(item) &&
+      typeof (item as Record<string, unknown>).label === 'string' &&
+      typeof (item as Record<string, unknown>).value === 'string'
+  );
 }
 
 function parseMilestones(
   value: Json | null | undefined
 ): { title: string; status: 'Completed' | 'In Progress' | 'Upcoming'; date: string }[] {
   if (!Array.isArray(value)) return [];
-  return value
-    .filter(
-      (item): item is { title: string; status: 'Completed' | 'In Progress' | 'Upcoming'; date: string } =>
-        Boolean(item) &&
-        typeof item === 'object' &&
-        !Array.isArray(item) &&
-        typeof (item as Record<string, unknown>).title === 'string'
-    );
+  return value.filter(
+    (item): item is { title: string; status: 'Completed' | 'In Progress' | 'Upcoming'; date: string } =>
+      Boolean(item) &&
+      typeof item === 'object' &&
+      !Array.isArray(item) &&
+      typeof (item as Record<string, unknown>).title === 'string'
+  );
 }
 
 function resolveCoverUrl(client: SupabaseClient<Database>, coverPath: string | null): string {
   if (!coverPath) return IMAGES.solarEnergy;
-  if (coverPath.startsWith('http://') || coverPath.startsWith('https://') || coverPath.startsWith('/')) {
+  if (
+    coverPath.startsWith('http://') ||
+    coverPath.startsWith('https://') ||
+    coverPath.startsWith('/')
+  ) {
     return coverPath;
   }
   const { data } = client.storage.from(STORAGE_BUCKETS.opportunityCovers).getPublicUrl(coverPath);
   return data.publicUrl || IMAGES.solarEnergy;
 }
 
+async function ensureBrowserClient(): Promise<SupabaseClient<Database>> {
+  const existing = getSupabaseBrowserClient();
+  if (existing) return existing;
+  const initialized = await initSupabaseBrowserClient();
+  if (!initialized) {
+    throw new AuthActionError('Authentication service is not configured yet.');
+  }
+  return initialized;
+}
+
 /* ============================================================================
-   1. AUTHENTICATION & AUTHORITATIVE PROFILE LOADING
+   1. AUTHENTICATION, GOOGLE OAUTH CALLBACK & AUTHORITATIVE PROFILE LOADING
    ============================================================================ */
 
 export async function loadCurrentLiveAuthProfile(
   client: SupabaseClient<Database>
 ): Promise<LiveAuthProfile | null> {
-  const { data: sessionData } = await client.auth.getSession();
+  const { data: sessionData, error: sessionError } = await client.auth.getSession();
+  if (sessionError) {
+    throw toAuthActionError(sessionError, 'Unable to read authentication session.');
+  }
+
   const user = sessionData.session?.user;
   if (!user) return null;
 
-  const { data: profileRow, error } = await client
+  let { data: profileRow, error } = await client
     .from('profiles')
-    .select('id, email, full_name, role, account_status, organization, location')
+    .select('id, email, full_name, role, account_status, organization, location, avatar_url')
     .eq('id', user.id)
-    .single();
+    .maybeSingle();
 
-  if (error || !profileRow) {
+  // Brief single retry to accommodate post-OAuth signup trigger replication
+  if (!profileRow && !error) {
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    const retry = await client
+      .from('profiles')
+      .select('id, email, full_name, role, account_status, organization, location, avatar_url')
+      .eq('id', user.id)
+      .maybeSingle();
+    profileRow = retry.data;
+    error = retry.error;
+  }
+
+  if (error) {
+    throw new AuthActionError(
+      'Unable to load your profile from the database. Please try signing in again.'
+    );
+  }
+
+  if (!profileRow) {
     return null;
   }
 
   // Suspended accounts are immediately signed out and denied workspace entry
   if (profileRow.account_status === 'suspended') {
     await client.auth.signOut();
-    throw new Error('Your account has been suspended. Please contact platform administration.');
+    throw new AuthActionError(
+      'Your account has been suspended. Please contact platform administration.'
+    );
   }
 
-  const [{ data: investorProfile }, { data: subRows }] = await Promise.all([
+  const [{ data: investorProfile }, { data: ownerProfile }, { data: subRows }] = await Promise.all([
     client
       .from('investor_profiles')
       .select('focus_sectors, preferred_locations, ticket_min_usd, ticket_max_usd')
+      .eq('user_id', user.id)
+      .maybeSingle(),
+    client
+      .from('owner_profiles')
+      .select('company_name')
       .eq('user_id', user.id)
       .maybeSingle(),
     client
@@ -175,6 +503,11 @@ export async function loadCurrentLiveAuthProfile(
       ? `$${investorProfile.ticket_min_usd.toLocaleString()} – $${investorProfile.ticket_max_usd.toLocaleString()}`
       : '$100,000 – $500,000';
 
+  const resolvedOrg =
+    profileRow.organization ||
+    ownerProfile?.company_name ||
+    'OpportunityScout Member';
+
   return {
     id: profileRow.id,
     role: profileRow.role,
@@ -183,7 +516,7 @@ export async function loadCurrentLiveAuthProfile(
       name: profileRow.full_name,
       email: profileRow.email,
       role: profileRow.role,
-      organization: profileRow.organization || 'OpportunityScout Member',
+      organization: resolvedOrg,
       location: profileRow.location || 'Global',
       focusSectors: investorProfile?.focus_sectors ?? ['Clean Energy', 'Agriculture'],
       preferredLocations: investorProfile?.preferred_locations ?? ['East Africa', 'West Africa'],
@@ -194,20 +527,25 @@ export async function loadCurrentLiveAuthProfile(
 }
 
 export async function signInLiveUser(email: string, password: string): Promise<LiveAuthProfile> {
-  const client = getSupabaseBrowserClient();
-  if (!client) {
-    throw new Error('Supabase is not configured yet.');
-  }
+  const client = await ensureBrowserClient();
 
-  const { error } = await client.auth.signInWithPassword({ email, password });
+  const { error } = await client.auth.signInWithPassword({
+    email: email.trim().toLowerCase(),
+    password,
+  });
   if (error) {
-    throw new Error(error.message);
+    throw toAuthActionError(
+      error,
+      'Unable to sign in. Please check your email and password.'
+    );
   }
 
   const authProfile = await loadCurrentLiveAuthProfile(client);
   if (!authProfile) {
     await client.auth.signOut();
-    throw new Error('Your user profile could not be loaded. Please verify your email or contact support.');
+    throw new AuthActionError(
+      'Your user profile could not be loaded. Please verify your email or contact support.'
+    );
   }
   return authProfile;
 }
@@ -217,90 +555,245 @@ export async function signUpLiveUser(params: {
   password: string;
   fullName: string;
   accountType: 'investor' | 'owner';
-}): Promise<{ needsEmailConfirmation: boolean }> {
-  const client = getSupabaseBrowserClient();
-  if (!client) {
-    throw new Error('Supabase is not configured yet.');
+}): Promise<{
+  needsEmailConfirmation: boolean;
+  possibleExistingAccount: boolean;
+  authProfile: LiveAuthProfile | null;
+}> {
+  if (params.accountType !== 'investor' && params.accountType !== 'owner') {
+    throw new AuthActionError('Invalid account type selected.');
   }
 
+  const client = await ensureBrowserClient();
+
   const { data, error } = await client.auth.signUp({
-    email: params.email,
+    email: params.email.trim().toLowerCase(),
     password: params.password,
     options: {
-      emailRedirectTo: `${window.location.origin}/login`,
+      emailRedirectTo: `${window.location.origin}/auth/callback?type=signup`,
       data: {
-        full_name: params.fullName,
+        full_name: params.fullName.trim(),
         account_type: params.accountType,
       },
     },
   });
 
   if (error) {
-    throw new Error(error.message);
+    throw toAuthActionError(error, 'Unable to create your account. Please try again.');
   }
 
-  return { needsEmailConfirmation: !data.session };
+  // Supabase returns a user object with an empty identities array when email already exists
+  // and Confirm Email is enabled (prevents account enumeration while allowing safe UX guidance).
+  const identities = data.user?.identities;
+  const possibleExistingAccount = Boolean(
+    data.user && !data.session && Array.isArray(identities) && identities.length === 0
+  );
+
+  if (data.session) {
+    const authProfile = await loadCurrentLiveAuthProfile(client);
+    return {
+      needsEmailConfirmation: false,
+      possibleExistingAccount: false,
+      authProfile,
+    };
+  }
+
+  return {
+    needsEmailConfirmation: true,
+    possibleExistingAccount,
+    authProfile: null,
+  };
 }
 
-export async function signInWithGoogleLive(): Promise<void> {
-  const client = getSupabaseBrowserClient();
-  if (!client) {
-    throw new Error('Supabase is not configured yet.');
+export async function signInWithGoogleLive(options?: {
+  accountType?: 'investor' | 'owner';
+  nextPath?: string | null;
+}): Promise<void> {
+  const client = await ensureBrowserClient();
+
+  if (options?.accountType || options?.nextPath) {
+    savePendingOAuthIntent({
+      accountType: options.accountType,
+      nextPath: options.nextPath,
+    });
   }
 
   const { error } = await client.auth.signInWithOAuth({
     provider: 'google',
     options: {
-      redirectTo: `${window.location.origin}/login`,
+      redirectTo: `${window.location.origin}/auth/callback`,
+      queryParams: {
+        prompt: 'select_account',
+      },
     },
   });
 
   if (error) {
-    throw new Error(error.message);
+    throw toAuthActionError(
+      error,
+      'Unable to start Google sign-in. Please try again.'
+    );
+  }
+}
+
+export async function completeOAuthCallbackLive(
+  search: string,
+  hash: string
+): Promise<OAuthCallbackResult> {
+  const parsed = parseOAuthCallbackParams(search, hash);
+
+  if (parsed.errorCode || parsed.errorDescription) {
+    const raw = parsed.errorDescription || parsed.errorCode || 'Authentication failed';
+    return {
+      status: parsed.isCancelled ? 'cancelled' : 'error',
+      message: normalizeAuthErrorMessage(
+        { code: parsed.errorCode ?? '', message: raw },
+        'Authentication could not be completed.'
+      ),
+    };
+  }
+
+  const client = await ensureBrowserClient();
+
+  try {
+    if (parsed.code) {
+      let pending = inFlightCodeExchanges.get(parsed.code);
+      if (!pending) {
+        pending = (async () => {
+          const { data: existing } = await client.auth.getSession();
+          if (existing.session) return;
+          const { error } = await client.auth.exchangeCodeForSession(parsed.code as string);
+          if (error) {
+            throw toAuthActionError(
+              error,
+              'Your sign-in link has expired or was already used. Please sign in again.'
+            );
+          }
+        })();
+        inFlightCodeExchanges.set(parsed.code, pending);
+      }
+
+      try {
+        await pending;
+      } finally {
+        // Keep brief deduplication window across React StrictMode remounts, then release
+        setTimeout(() => {
+          inFlightCodeExchanges.delete(parsed.code as string);
+        }, 5000);
+      }
+    } else if (parsed.accessToken && parsed.refreshToken) {
+      const { error } = await client.auth.setSession({
+        access_token: parsed.accessToken,
+        refresh_token: parsed.refreshToken,
+      });
+      if (error) {
+        throw toAuthActionError(
+          error,
+          'Unable to complete your sign-in session. Please try again.'
+        );
+      }
+    }
+
+    const { data: sessionData } = await client.auth.getSession();
+    if (!sessionData.session) {
+      return {
+        status: 'error',
+        message:
+          'No active authentication session was found for this link. The link may have expired or already been used.',
+      };
+    }
+
+    if (parsed.type === 'recovery') {
+      return {
+        status: 'recovery',
+        nextPath: '/reset-password',
+      };
+    }
+
+    const pendingIntent = consumePendingOAuthIntent();
+    let roleOnboardingApplied = false;
+
+    if (pendingIntent?.accountType === 'owner') {
+      const { error: rpcErr } = await client.rpc('complete_initial_account_type', {
+        target_role: 'owner',
+      });
+      if (!rpcErr) {
+        roleOnboardingApplied = true;
+      }
+    }
+
+    const authProfile = await loadCurrentLiveAuthProfile(client);
+    if (!authProfile) {
+      await client.auth.signOut();
+      return {
+        status: 'error',
+        message:
+          'Your account session was verified, but your user profile could not be loaded. Please sign in again or contact support.',
+      };
+    }
+
+    return {
+      status: 'authenticated',
+      authProfile,
+      nextPath: sanitizePostAuthRedirectPath(pendingIntent?.nextPath),
+      roleOnboardingApplied,
+    };
+  } catch (err: unknown) {
+    return {
+      status: 'error',
+      message: normalizeAuthErrorMessage(
+        err,
+        'Unable to complete sign-in. Please try again.'
+      ),
+    };
   }
 }
 
 export async function requestPasswordResetLive(email: string): Promise<void> {
-  const client = getSupabaseBrowserClient();
-  if (!client) {
-    throw new Error('Supabase is not configured yet.');
-  }
+  const client = await ensureBrowserClient();
 
-  const { error } = await client.auth.resetPasswordForEmail(email, {
+  const { error } = await client.auth.resetPasswordForEmail(email.trim().toLowerCase(), {
     redirectTo: `${window.location.origin}/reset-password`,
   });
   if (error) {
-    throw new Error(error.message);
+    throw toAuthActionError(
+      error,
+      'Unable to send password reset instructions right now. Please try again later.'
+    );
   }
 }
 
 export async function updatePasswordLive(newPassword: string): Promise<void> {
-  const client = getSupabaseBrowserClient();
-  if (!client) {
-    throw new Error('Supabase is not configured yet.');
+  const client = await ensureBrowserClient();
+
+  const { data: sessionData } = await client.auth.getSession();
+  if (!sessionData.session) {
+    throw new AuthActionError(
+      'Your password reset link is missing or has expired. Please request a new reset email.'
+    );
   }
 
   const { error } = await client.auth.updateUser({ password: newPassword });
   if (error) {
-    throw new Error(error.message);
+    throw toAuthActionError(error, 'Unable to update your password. Please try again.');
   }
 }
 
 export async function resendVerificationEmailLive(email: string): Promise<void> {
-  const client = getSupabaseBrowserClient();
-  if (!client) {
-    throw new Error('Supabase is not configured yet.');
-  }
+  const client = await ensureBrowserClient();
 
   const { error } = await client.auth.resend({
     type: 'signup',
-    email,
+    email: email.trim().toLowerCase(),
     options: {
-      emailRedirectTo: `${window.location.origin}/login`,
+      emailRedirectTo: `${window.location.origin}/auth/callback?type=signup`,
     },
   });
   if (error) {
-    throw new Error(error.message);
+    throw toAuthActionError(
+      error,
+      'Unable to resend verification email right now. Please wait a moment and try again.'
+    );
   }
 }
 
@@ -312,7 +805,7 @@ export async function signOutLiveUser(): Promise<void> {
 }
 
 /* ============================================================================
-   2. OPPORTUNITIES, DOCUMENTS & SAVED LISTINGS (RLS-SCOPED)
+   2. OPPORTUNITIES, DOCUMENTS, STORAGE UPLOADS & SAVED LISTINGS (RLS-SCOPED)
    ============================================================================ */
 
 export async function fetchLiveOpportunities(
@@ -329,7 +822,7 @@ export async function fetchLiveOpportunities(
 
   const oppIds = oppRows.map((o) => o.id);
 
-  const [{ data: ownerSummaries }, { data: docRows }, { data: aiRows }] = await Promise.all([
+  const [ownerSummaryRes, docRes, aiRes] = await Promise.all([
     client
       .from('opportunity_public_owner_summary')
       .select('opportunity_id, display_name, location, public_summary')
@@ -346,12 +839,14 @@ export async function fetchLiveOpportunities(
       .eq('is_latest', true),
   ]);
 
-  const ownerMap = new Map(
-    (ownerSummaries ?? []).map((row) => [row.opportunity_id, row])
-  );
+  const ownerSummaries = ownerSummaryRes.error ? [] : ownerSummaryRes.data ?? [];
+  const docRows = docRes.error ? [] : docRes.data ?? [];
+  const aiRows = aiRes.error ? [] : aiRes.data ?? [];
+
+  const ownerMap = new Map(ownerSummaries.map((row) => [row.opportunity_id, row]));
 
   const docsByOpp = new Map<string, OpportunityDocument[]>();
-  for (const d of docRows ?? []) {
+  for (const d of docRows) {
     const list = docsByOpp.get(d.opportunity_id) ?? [];
     list.push({
       id: d.id,
@@ -367,7 +862,7 @@ export async function fetchLiveOpportunities(
   }
 
   const aiByOpp = new Map<string, AIAnalysisData>();
-  for (const a of aiRows ?? []) {
+  for (const a of aiRows) {
     aiByOpp.set(a.opportunity_id, {
       summary: a.summary,
       suggestedCategory: a.suggested_category,
@@ -383,6 +878,7 @@ export async function fetchLiveOpportunities(
     const ownerInfo = ownerMap.get(o.id);
     return {
       id: o.id,
+      ownerId: o.owner_id,
       title: o.title,
       category: o.category,
       sector: o.sector,
@@ -396,6 +892,7 @@ export async function fetchLiveOpportunities(
       goalsAndRequirements:
         o.goals_and_requirements || 'Structured growth capital and strategic investor partnership.',
       image: resolveCoverUrl(client, o.cover_image_path),
+      coverImagePath: o.cover_image_path ?? undefined,
       imageAlt: o.cover_image_alt || o.title,
       ownerName:
         ownerInfo?.display_name ||
@@ -479,6 +976,7 @@ export async function createLiveOpportunity(
       background: opp.background,
       goals_and_requirements: opp.goalsAndRequirements,
       funding_target_label: opp.fundingTarget,
+      cover_image_path: opp.coverImagePath ?? null,
       cover_image_alt: opp.imageAlt,
       key_metrics: opp.metrics as unknown as Json,
       milestones: opp.milestones as unknown as Json,
@@ -493,10 +991,52 @@ export async function createLiveOpportunity(
   return {
     ...opp,
     id: data.id,
+    ownerId,
     isSampleData: false,
     verification: 'Pending Review',
+    documents: [],
     createdAt: formatShortDate(data.created_at),
   };
+}
+
+export async function updateLiveOpportunity(
+  client: SupabaseClient<Database>,
+  opportunityId: string,
+  updates: Partial<Opportunity>
+): Promise<void> {
+  if (!isUuid(opportunityId)) return;
+
+  const payload: Database['public']['Tables']['opportunities']['Update'] = {};
+  if (typeof updates.title === 'string') payload.title = updates.title;
+  if (updates.category) payload.category = updates.category;
+  if (typeof updates.sector === 'string') payload.sector = updates.sector;
+  if (typeof updates.location === 'string') payload.location = updates.location;
+  if (typeof updates.stage === 'string') payload.stage = updates.stage;
+  if (typeof updates.shortDescription === 'string') payload.short_description = updates.shortDescription;
+  if (typeof updates.fullDescription === 'string') payload.full_description = updates.fullDescription;
+  if (typeof updates.background === 'string') payload.background = updates.background;
+  if (typeof updates.goalsAndRequirements === 'string') {
+    payload.goals_and_requirements = updates.goalsAndRequirements;
+  }
+  if (typeof updates.fundingTarget === 'string') {
+    payload.funding_target_label = updates.fundingTarget;
+  }
+  if (updates.ownerPrivacyMode) payload.owner_privacy_mode = updates.ownerPrivacyMode;
+  if (typeof updates.coverImagePath === 'string') payload.cover_image_path = updates.coverImagePath;
+  if (typeof updates.imageAlt === 'string') payload.cover_image_alt = updates.imageAlt;
+  if (updates.metrics) payload.key_metrics = updates.metrics as unknown as Json;
+  if (updates.milestones) payload.milestones = updates.milestones as unknown as Json;
+
+  if (Object.keys(payload).length === 0) return;
+
+  const { error } = await client
+    .from('opportunities')
+    .update(payload)
+    .eq('id', opportunityId);
+
+  if (error) {
+    throw new Error(error.message);
+  }
 }
 
 export async function updateLiveOpportunityVerification(
@@ -534,6 +1074,311 @@ export async function updateLiveOpportunityVerification(
   });
 }
 
+export async function uploadUserAvatar(
+  client: SupabaseClient<Database>,
+  userId: string,
+  file: File
+): Promise<string> {
+  const allowedTypes = new Set(['image/jpeg', 'image/png', 'image/webp']);
+  if (!allowedTypes.has(file.type)) {
+    throw new Error('Avatar must be a JPEG, PNG, or WebP image.');
+  }
+  if (file.size > 2 * 1024 * 1024) {
+    throw new Error('Avatar file must be 2 MB or smaller.');
+  }
+
+  const safeName = sanitizeStorageFileName(file.name);
+  const storagePath = `${userId}/${Date.now()}-${safeName}`;
+
+  const { error: uploadError } = await client.storage
+    .from(STORAGE_BUCKETS.userAvatars)
+    .upload(storagePath, file, {
+      contentType: file.type,
+      upsert: false,
+    });
+
+  if (uploadError) {
+    throw new Error(uploadError.message);
+  }
+
+  const { data } = client.storage.from(STORAGE_BUCKETS.userAvatars).getPublicUrl(storagePath);
+  const publicUrl = data.publicUrl;
+
+  const { error: profileErr } = await client
+    .from('profiles')
+    .update({ avatar_url: publicUrl })
+    .eq('id', userId);
+
+  if (profileErr) {
+    throw new Error(profileErr.message);
+  }
+
+  return publicUrl;
+}
+
+export async function uploadOpportunityCover(
+  client: SupabaseClient<Database>,
+  ownerId: string,
+  opportunityId: string,
+  file: File
+): Promise<{ storagePath: string; publicUrl: string }> {
+  const allowedTypes = new Set(['image/jpeg', 'image/png', 'image/webp']);
+  if (!allowedTypes.has(file.type)) {
+    throw new Error('Cover image must be a JPEG, PNG, or WebP file.');
+  }
+  if (file.size > 5 * 1024 * 1024) {
+    throw new Error('Cover image must be 5 MB or smaller.');
+  }
+
+  const safeName = sanitizeStorageFileName(file.name);
+  const storagePath = `${ownerId}/${opportunityId}/${Date.now()}-${safeName}`;
+
+  const { error: uploadError } = await client.storage
+    .from(STORAGE_BUCKETS.opportunityCovers)
+    .upload(storagePath, file, {
+      contentType: file.type,
+      upsert: false,
+    });
+
+  if (uploadError) {
+    throw new Error(uploadError.message);
+  }
+
+  const { error: updateErr } = await client
+    .from('opportunities')
+    .update({ cover_image_path: storagePath })
+    .eq('id', opportunityId);
+
+  if (updateErr) {
+    throw new Error(updateErr.message);
+  }
+
+  const { data } = client.storage
+    .from(STORAGE_BUCKETS.opportunityCovers)
+    .getPublicUrl(storagePath);
+
+  return { storagePath, publicUrl: data.publicUrl };
+}
+
+export const OPPORTUNITY_DOCUMENT_MAX_BYTES = 25 * 1024 * 1024; // 26,214,400 bytes (matches 0003)
+
+export const OPPORTUNITY_DOCUMENT_ALLOWED_MIME_TYPES = [
+  'application/pdf',
+  'application/msword',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  'application/vnd.ms-excel',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  'application/vnd.ms-powerpoint',
+  'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+] as const;
+
+const OPPORTUNITY_DOCUMENT_ALLOWED_MIME_SET = new Set<string>(
+  OPPORTUNITY_DOCUMENT_ALLOWED_MIME_TYPES
+);
+
+export const OPPORTUNITY_DOCUMENT_ACCEPT_ATTRIBUTE = [
+  '.pdf',
+  '.doc',
+  '.docx',
+  '.xls',
+  '.xlsx',
+  '.ppt',
+  '.pptx',
+  '.png',
+  '.jpg',
+  '.jpeg',
+  '.webp',
+  ...OPPORTUNITY_DOCUMENT_ALLOWED_MIME_TYPES,
+].join(',');
+
+export function buildOpportunityDocumentStoragePath(
+  opportunityId: string,
+  documentId: string,
+  fileName: string,
+  timestamp: number = Date.now()
+): string {
+  const safeName = sanitizeStorageFileName(fileName);
+  return `${opportunityId}/${documentId}/${timestamp}-${safeName}`;
+}
+
+export async function uploadOpportunityDocument(
+  client: SupabaseClient<Database>,
+  opportunityId: string,
+  uploaderId: string,
+  file: File,
+  meta?: {
+    title?: string;
+    description?: string;
+    documentCategory?: string;
+    accessLevel?: DbDocumentAccessLevel;
+  }
+): Promise<OpportunityDocument> {
+  const normalizedMimeType = (file.type || '').trim().toLowerCase();
+  if (!normalizedMimeType || !OPPORTUNITY_DOCUMENT_ALLOWED_MIME_SET.has(normalizedMimeType)) {
+    throw new Error(
+      'Unsupported file type. Supporting documents must be PDF, Word (.doc/.docx), Excel (.xls/.xlsx), PowerPoint (.ppt/.pptx), or PNG/JPEG/WebP images.'
+    );
+  }
+  if (file.size <= 0) {
+    throw new Error('Supporting document cannot be empty.');
+  }
+  if (file.size > OPPORTUNITY_DOCUMENT_MAX_BYTES) {
+    throw new Error('Supporting document must be 25 MB or smaller.');
+  }
+
+  const documentId = crypto.randomUUID();
+  const safeName = sanitizeStorageFileName(file.name);
+  const storagePath = buildOpportunityDocumentStoragePath(opportunityId, documentId, file.name);
+
+  const { error: uploadError } = await client.storage
+    .from(STORAGE_BUCKETS.opportunityDocuments)
+    .upload(storagePath, file, {
+      contentType: normalizedMimeType,
+      upsert: false,
+    });
+
+  if (uploadError) {
+    throw new Error(uploadError.message);
+  }
+
+  const rawTitle = meta?.title?.trim() || safeName;
+  const title = rawTitle.length >= 2 ? rawTitle : 'Supporting Document';
+  const accessLevel: DbDocumentAccessLevel = meta?.accessLevel ?? 'approved_only';
+
+  let insertedData: Database['public']['Tables']['opportunity_documents']['Row'] | null = null;
+  let dbErrorMessage: string | null = null;
+
+  try {
+    const { data, error: insertError } = await client
+      .from('opportunity_documents')
+      .insert({
+        id: documentId,
+        opportunity_id: opportunityId,
+        uploaded_by: uploaderId,
+        title,
+        document_category: meta?.documentCategory || 'pitch_deck',
+        description: meta?.description || null,
+        access_level: accessLevel,
+        storage_bucket: STORAGE_BUCKETS.opportunityDocuments,
+        storage_path: storagePath,
+        mime_type: normalizedMimeType,
+        file_size_bytes: file.size,
+      })
+      .select('*')
+      .single();
+
+    if (insertError || !data) {
+      dbErrorMessage = insertError?.message || 'Unable to register uploaded document.';
+    } else {
+      insertedData = data;
+    }
+  } catch (err: unknown) {
+    dbErrorMessage = err instanceof Error ? err.message : 'Unable to register uploaded document.';
+  }
+
+  if (!insertedData) {
+    const originalError = dbErrorMessage || 'Unable to register uploaded document.';
+    let cleanupFailureDetail: string | null = null;
+
+    try {
+      const { error: removeError } = await client.storage
+        .from(STORAGE_BUCKETS.opportunityDocuments)
+        .remove([storagePath]);
+      if (removeError) {
+        cleanupFailureDetail = removeError.message;
+      }
+    } catch (cleanupErr: unknown) {
+      cleanupFailureDetail =
+        cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr);
+    }
+
+    if (cleanupFailureDetail) {
+      console.error(
+        `[uploadOpportunityDocument] Failed to clean up newly uploaded storage object "${storagePath}": ${cleanupFailureDetail}`
+      );
+      throw new Error(
+        `${originalError} (Storage cleanup warning: ${cleanupFailureDetail})`
+      );
+    }
+
+    throw new Error(originalError);
+  }
+
+  return {
+    id: insertedData.id,
+    title: insertedData.title,
+    type: insertedData.mime_type.includes('pdf')
+      ? 'PDF'
+      : insertedData.document_category.toUpperCase(),
+    size: formatFileSize(insertedData.file_size_bytes),
+    updatedAt: formatShortDate(insertedData.updated_at),
+    summary: insertedData.description || 'Verified supporting documentation.',
+    accessLevel:
+      insertedData.access_level === 'public_preview' ? 'Public Preview' : 'Available Upon Request',
+  };
+}
+
+export async function uploadMessageAttachment(
+  client: SupabaseClient<Database>,
+  connectionId: string,
+  messageId: string,
+  uploaderId: string,
+  file: File
+): Promise<{ id: string; fileName: string }> {
+  const allowedTypes = new Set([
+    'application/pdf',
+    'image/jpeg',
+    'image/png',
+    'image/webp',
+    'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  ]);
+  if (!allowedTypes.has(file.type)) {
+    throw new Error('Attachment must be a PDF, image, Word, or Excel file.');
+  }
+  if (file.size > 10 * 1024 * 1024) {
+    throw new Error('Message attachment must be 10 MB or smaller.');
+  }
+
+  const safeName = sanitizeStorageFileName(file.name);
+  const storagePath = `${connectionId}/${messageId}/${Date.now()}-${safeName}`;
+
+  const { error: uploadError } = await client.storage
+    .from(STORAGE_BUCKETS.messageAttachments)
+    .upload(storagePath, file, {
+      contentType: file.type,
+      upsert: false,
+    });
+
+  if (uploadError) {
+    throw new Error(uploadError.message);
+  }
+
+  const { data, error: insertError } = await client
+    .from('message_attachments')
+    .insert({
+      message_id: messageId,
+      connection_id: connectionId,
+      uploaded_by: uploaderId,
+      file_name: safeName,
+      storage_bucket: STORAGE_BUCKETS.messageAttachments,
+      storage_path: storagePath,
+      mime_type: file.type,
+      file_size_bytes: file.size,
+    })
+    .select('id, file_name')
+    .single();
+
+  if (insertError || !data) {
+    throw new Error(insertError?.message || 'Unable to attach file.');
+  }
+
+  return { id: data.id, fileName: data.file_name };
+}
+
 /**
  * Downloads a private opportunity document strictly through the RLS-verified Express signed URL route.
  */
@@ -569,7 +1414,7 @@ export async function getAuthorizedAttachmentDownloadUrl(
 }
 
 /* ============================================================================
-   3. INTEREST REQUESTS, CONNECTIONS & PRIVATE MESSAGING (RLS-SCOPED)
+   3. INTEREST REQUESTS, CONNECTIONS, MESSAGING & NOTIFICATIONS (RLS-SCOPED)
    ============================================================================ */
 
 export async function fetchLiveInterestRequests(
@@ -749,14 +1594,60 @@ export async function sendLiveMessage(
   connectionId: string,
   senderId: string,
   body: string
-): Promise<void> {
-  if (!isUuid(connectionId)) return;
+): Promise<string | null> {
+  if (!isUuid(connectionId)) return null;
 
-  const { error } = await client.from('messages').insert({
-    connection_id: connectionId,
-    sender_id: senderId,
-    body,
-  });
+  const { data, error } = await client
+    .from('messages')
+    .insert({
+      connection_id: connectionId,
+      sender_id: senderId,
+      body,
+    })
+    .select('id')
+    .single();
+
+  if (error) {
+    throw new Error(error.message);
+  }
+
+  return data?.id ?? null;
+}
+
+export async function fetchLiveNotifications(
+  client: SupabaseClient<Database>,
+  userId: string
+): Promise<UserNotification[]> {
+  const { data, error } = await client
+    .from('notifications')
+    .select('*')
+    .eq('user_id', userId)
+    .order('created_at', { ascending: false })
+    .limit(50);
+
+  if (error || !data) return [];
+
+  return data.map((n) => ({
+    id: n.id,
+    type: n.type,
+    title: n.title,
+    body: n.body,
+    linkPath: n.action_url,
+    isRead: n.is_read,
+    createdAt: formatShortDate(n.created_at),
+  }));
+}
+
+export async function markLiveNotificationRead(
+  client: SupabaseClient<Database>,
+  notificationId: string
+): Promise<void> {
+  if (!isUuid(notificationId)) return;
+
+  const { error } = await client
+    .from('notifications')
+    .update({ is_read: true, read_at: new Date().toISOString() })
+    .eq('id', notificationId);
 
   if (error) {
     throw new Error(error.message);
@@ -764,8 +1655,40 @@ export async function sendLiveMessage(
 }
 
 /* ============================================================================
-   4. INVESTOR PREFERENCES & ADMIN USER GOVERNANCE
+   4. USER PROFILE, INVESTOR PREFERENCES & ADMIN USER GOVERNANCE
    ============================================================================ */
+
+export async function updateLiveUserProfile(
+  client: SupabaseClient<Database>,
+  userId: string,
+  updates: {
+    fullName?: string;
+    organization?: string;
+    location?: string;
+    avatarUrl?: string;
+  }
+): Promise<void> {
+  const payload: Database['public']['Tables']['profiles']['Update'] = {};
+  if (typeof updates.fullName === 'string' && updates.fullName.trim().length >= 2) {
+    payload.full_name = updates.fullName.trim();
+  }
+  if (typeof updates.organization === 'string') {
+    payload.organization = updates.organization.trim() || null;
+  }
+  if (typeof updates.location === 'string') {
+    payload.location = updates.location.trim() || null;
+  }
+  if (typeof updates.avatarUrl === 'string') {
+    payload.avatar_url = updates.avatarUrl;
+  }
+
+  if (Object.keys(payload).length === 0) return;
+
+  const { error } = await client.from('profiles').update(payload).eq('id', userId);
+  if (error) {
+    throw new Error(error.message);
+  }
+}
 
 export async function updateLiveInvestorFocusSectors(
   client: SupabaseClient<Database>,

@@ -5,21 +5,27 @@ export const loginSchema = z.object({
   password: z.string().min(8, 'Password must be at least 8 characters.'),
 });
 
-export const registerSchema = z.object({
-  fullName: z.string().trim().min(2, 'Enter your full name (at least 2 characters).'),
-  email: z.string().trim().email('Enter a valid email address.'),
-  password: z
-    .string()
-    .min(8, 'Password must be at least 8 characters.')
-    .regex(/[A-Z]/, 'Include at least one uppercase letter.')
-    .regex(/[0-9]/, 'Include at least one number.'),
-  accountType: z.enum(['investor', 'owner'], {
-    message: 'Select Investor or Opportunity Owner.',
-  }),
-  agreedToTerms: z.literal(true, {
-    message: 'You must agree to the Terms and Privacy Policy.',
-  }),
-});
+export const registerSchema = z
+  .object({
+    fullName: z.string().trim().min(2, 'Enter your full name (at least 2 characters).'),
+    email: z.string().trim().email('Enter a valid email address.'),
+    password: z
+      .string()
+      .min(8, 'Password must be at least 8 characters.')
+      .regex(/[A-Z]/, 'Include at least one uppercase letter.')
+      .regex(/[0-9]/, 'Include at least one number.'),
+    confirmPassword: z.string().min(1, 'Please confirm your password.'),
+    accountType: z.enum(['investor', 'owner'], {
+      message: 'Select Investor or Opportunity Owner.',
+    }),
+    agreedToTerms: z.literal(true, {
+      message: 'You must agree to the Terms and Privacy Policy.',
+    }),
+  })
+  .refine((data) => data.password === data.confirmPassword, {
+    message: 'Passwords do not match.',
+    path: ['confirmPassword'],
+  });
 
 export const forgotPasswordSchema = z.object({
   email: z.string().trim().email('Enter the email address associated with your account.'),

@@ -1,4 +1,4 @@
-import { AccountRole } from '../types';
+import type { AccountRole } from '../types.js';
 
 export type Permission =
   | 'opportunities:read_published'

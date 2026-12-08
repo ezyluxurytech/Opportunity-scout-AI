@@ -1,4 +1,4 @@
-import { apiApp } from '../server/app';
+import { apiApp } from '../server/app.js';
 
 /**
  * Vercel Serverless Function entrypoint for all /api/* routes.

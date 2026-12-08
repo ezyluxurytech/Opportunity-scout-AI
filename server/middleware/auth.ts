@@ -1,8 +1,8 @@
 import type { NextFunction, Request, Response } from 'express';
 import type { SupabaseClient } from '@supabase/supabase-js';
-import type { Database, DbAccountRole, DbAccountStatus } from '../../src/lib/supabase/database.types';
-import { hasPermission, Permission, STORAGE_BUCKETS } from '../../src/lib/rbac';
-import { createUserSupabaseClient, getSupabaseAdminClient } from '../supabase';
+import type { Database, DbAccountRole, DbAccountStatus } from '../../src/lib/supabase/database.types.js';
+import { hasPermission, Permission, STORAGE_BUCKETS } from '../../src/lib/rbac.js';
+import { createUserSupabaseClient, getSupabaseAdminClient } from '../supabase.js';
 
 export interface AuthenticatedUser {
   id: string;

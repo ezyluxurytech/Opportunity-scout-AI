@@ -5,6 +5,7 @@ import {
   Bookmark,
   BookmarkCheck,
   CheckCircle2,
+  Download,
   FileText,
   HelpCircle,
   Info,
@@ -19,6 +20,8 @@ import { BrandLogo } from '../components/BrandLogo';
 import { Button } from '../components/ui/button';
 import { Textarea } from '../components/ui/input';
 import { SafeImage } from '../components/SafeImage';
+import { isLiveSupabaseEnabled } from '../lib/supabase/client';
+import { getAuthorizedDocumentDownloadUrl, isUuid } from '../services/supabaseData';
 
 interface OpportunityDetailsPageProps {
   opportunities: Opportunity[];
@@ -42,10 +45,38 @@ export const OpportunityDetailsPage: React.FC<OpportunityDetailsPageProps> = ({
   const [showInterestModal, setShowInterestModal] = useState(false);
   const [showProfileModal, setShowProfileModal] = useState(false);
   const [previewDoc, setPreviewDoc] = useState<OpportunityDocument | null>(null);
+  const [docDownloadLoading, setDocDownloadLoading] = useState(false);
+  const [docDownloadError, setDocDownloadError] = useState<string | null>(null);
   const [ticketSize, setTicketSize] = useState('$100,000 – $250,000');
   const [interestMessage, setInterestMessage] = useState('');
   const [formError, setFormError] = useState<string | null>(null);
   const [interestSubmitted, setInterestSubmitted] = useState(false);
+  const liveSupabase = isLiveSupabaseEnabled();
+
+  const handleAuthorizedDocumentDownload = async (doc: OpportunityDocument) => {
+    if (!isUuid(doc.id) || docDownloadLoading) return;
+    setDocDownloadLoading(true);
+    setDocDownloadError(null);
+    try {
+      const { signedUrl, fileName } = await getAuthorizedDocumentDownloadUrl(doc.id);
+      const anchor = document.createElement('a');
+      anchor.href = signedUrl;
+      anchor.download = fileName || doc.title;
+      anchor.rel = 'noopener noreferrer';
+      anchor.target = '_blank';
+      document.body.appendChild(anchor);
+      anchor.click();
+      document.body.removeChild(anchor);
+    } catch (err: unknown) {
+      setDocDownloadError(
+        err instanceof Error
+          ? err.message
+          : 'You need an approved interest connection or owner access to download this document.'
+      );
+    } finally {
+      setDocDownloadLoading(false);
+    }
+  };
 
   if (!opportunity) {
     return (
@@ -278,7 +309,10 @@ export const OpportunityDetailsPage: React.FC<OpportunityDetailsPageProps> = ({
                         type="button"
                         variant="outline"
                         size="sm"
-                        onClick={() => setPreviewDoc(doc)}
+                        onClick={() => {
+                          setDocDownloadError(null);
+                          setPreviewDoc(doc);
+                        }}
                       >
                         {doc.accessLevel === 'Public Preview' ? 'Preview Summary' : 'Request Access'}
                       </Button>
@@ -443,8 +477,12 @@ export const OpportunityDetailsPage: React.FC<OpportunityDetailsPageProps> = ({
               <div role="status" className="bg-success-container border border-success rounded-md p-5 flex items-center gap-3 text-on-success-container">
                 <CheckCircle2 className="w-6 h-6 shrink-0" />
                 <div>
-                  <p className="font-semibold">Interest Request Recorded (Phase 1 Preview)</p>
-                  <p className="text-body-sm">In the live release, the owner reviews your request before sharing private documents.</p>
+                  <p className="font-semibold">
+                    {liveSupabase ? 'Interest Request Submitted' : 'Interest Request Recorded (Preview)'}
+                  </p>
+                  <p className="text-body-sm">
+                    The opportunity owner will review your request before opening a direct connection and sharing confidential documents.
+                  </p>
                 </div>
               </div>
             ) : (
@@ -554,7 +592,23 @@ export const OpportunityDetailsPage: React.FC<OpportunityDetailsPageProps> = ({
             <div className="p-4 rounded bg-light-surface-container-low border border-light-outline-variant text-body-md text-light-on-surface-variant">
               {previewDoc.summary}
             </div>
-            <div className="flex justify-end gap-3">
+            {docDownloadError && (
+              <div role="alert" className="rounded bg-light-error-container border border-light-error/40 px-4 py-2.5 text-body-sm text-light-on-error-container">
+                {docDownloadError}
+              </div>
+            )}
+            <div className="flex flex-wrap justify-end gap-3">
+              {liveSupabase && isUuid(previewDoc.id) && (
+                <Button
+                  type="button"
+                  variant="secondary"
+                  disabled={docDownloadLoading}
+                  onClick={() => void handleAuthorizedDocumentDownload(previewDoc)}
+                >
+                  <Download className="w-4 h-4" />
+                  <span>{docDownloadLoading ? 'Authorizing...' : 'Download File'}</span>
+                </Button>
+              )}
               {previewDoc.accessLevel === 'Available Upon Request' && (
                 <Button
                   type="button"

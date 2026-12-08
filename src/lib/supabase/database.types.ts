@@ -732,6 +732,10 @@ export interface Database {
         Args: { input_text: string };
         Returns: string | null;
       };
+      complete_initial_account_type: {
+        Args: { target_role: string };
+        Returns: DbAccountRole;
+      };
     };
     Enums: {
       account_role: DbAccountRole;

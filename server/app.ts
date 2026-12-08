@@ -5,8 +5,8 @@ import {
   getPublicSupabaseConfig,
   getServerSupabaseConfigStatus,
   getSupabaseAdminClient,
-} from './supabase';
-import { getDetailedEnvDiagnostics, isConfiguredEnvValue, isValidSupabaseUrl } from './env';
+} from './supabase.js';
+import { getDetailedEnvDiagnostics, isConfiguredEnvValue, isValidSupabaseUrl } from './env.js';
 import {
   AuthenticatedRequest,
   issueAuthorizedDocumentSignedUrl,
@@ -15,15 +15,15 @@ import {
   requireAuth,
   requireRole,
   UUID_PATTERN,
-} from './middleware/auth';
-import { createRateLimiter } from './middleware/rateLimit';
+} from './middleware/auth.js';
+import { createRateLimiter } from './middleware/rateLimit.js';
 import {
   getOpenAIClient,
   persistOpportunityAnalysis,
   resolveOpenAIModel,
   runOpenAIInvestorRecommendations,
   runOpenAIOpportunityAnalysis,
-} from './openai';
+} from './openai.js';
 import {
   fetchVerifiedPaystackTransaction,
   getPaystackMode,
@@ -37,7 +37,7 @@ import {
   reconcileVerifiedPaystackTransaction,
   resolvePaystackSecretKey,
   verifyPaystackWebhookSignature,
-} from './paystack';
+} from './paystack.js';
 
 /**
  * Resolves the canonical application base URL for server-side callbacks (e.g. Paystack return URLs).

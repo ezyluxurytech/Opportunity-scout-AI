@@ -1307,7 +1307,7 @@ describe('Vercel Production Deployment Readiness, Serverless Isolation & Auth Hy
       .replace(/\/\/[^\n]*/g, '');
     const localServer = readProjectFile('server.ts');
 
-    expect(apiEntry).toContain("from '../server/app'");
+    expect(apiEntry).toContain("from '../server/app.js'");
     expect(apiEntry).toContain('export default apiApp');
     expect(apiEntry).not.toContain('vite');
     expect(apiEntry).not.toContain('.listen(');

@@ -1,6 +1,6 @@
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
-import type { Database } from '../src/lib/supabase/database.types';
-import { isConfiguredEnvValue, isValidSupabaseUrl } from './env';
+import type { Database } from '../src/lib/supabase/database.types.js';
+import { isConfiguredEnvValue, isValidSupabaseUrl } from './env.js';
 
 /**
  * Server-Only Supabase Integration Module (Express / Node.js)

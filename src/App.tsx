@@ -31,6 +31,7 @@ import { DiscoverPage } from './pages/DiscoverPage';
 import { OpportunityDetailsPage } from './pages/OpportunityDetailsPage';
 import { AboutPage, HowItWorksPage, PricingPage } from './pages/MarketingPages';
 import {
+  AuthCallbackPage,
   ForgotPasswordPage,
   LoginPage,
   RegisterPage,
@@ -65,7 +66,10 @@ import {
   toggleLivePlatformUserStatus,
   toggleLiveSavedOpportunity,
   updateLiveInvestorFocusSectors,
+  updateLiveOpportunity,
   updateLiveOpportunityVerification,
+  uploadOpportunityCover,
+  uploadOpportunityDocument,
 } from './services/supabaseData';
 
 const ScrollToTop: React.FC = () => {
@@ -77,6 +81,7 @@ const ScrollToTop: React.FC = () => {
 };
 
 export default function App() {
+  const initialLiveMode = isLiveSupabaseEnabled();
   const [darkMode, setDarkMode] = useState(false);
 
   // Authenticated session state (hydrated from Supabase Auth + public.profiles when live)
@@ -85,13 +90,26 @@ export default function App() {
   const [currentRole, setCurrentRole] = useState<AccountRole | null>(null);
   const [userProfiles, setUserProfiles] = useState<Record<AccountRole, UserProfile>>(DEFAULT_USER_PROFILES);
 
-  // Application data state (hydrates from Supabase PostgreSQL under RLS when configured)
-  const [opportunities, setOpportunities] = useState<Opportunity[]>(INITIAL_OPPORTUNITIES);
-  const [savedIds, setSavedIds] = useState<string[]>(['solar-energy-solutions']);
-  const [interestRequests, setInterestRequests] = useState<InterestRequest[]>(INITIAL_INTEREST_REQUESTS);
-  const [conversations, setConversations] = useState<Conversation[]>(INITIAL_CONVERSATIONS);
-  const [activeConversationId, setActiveConversationId] = useState<string>(INITIAL_CONVERSATIONS[0].id);
-  const [platformUsers, setPlatformUsers] = useState<PlatformUser[]>(INITIAL_USERS);
+  // Application data state (hydrates from Supabase PostgreSQL under RLS when configured;
+  // never falls back to hardcoded demo data when live Supabase mode is active)
+  const [opportunities, setOpportunities] = useState<Opportunity[]>(
+    initialLiveMode ? [] : INITIAL_OPPORTUNITIES
+  );
+  const [savedIds, setSavedIds] = useState<string[]>(
+    initialLiveMode ? [] : ['solar-energy-solutions']
+  );
+  const [interestRequests, setInterestRequests] = useState<InterestRequest[]>(
+    initialLiveMode ? [] : INITIAL_INTEREST_REQUESTS
+  );
+  const [conversations, setConversations] = useState<Conversation[]>(
+    initialLiveMode ? [] : INITIAL_CONVERSATIONS
+  );
+  const [activeConversationId, setActiveConversationId] = useState<string>(
+    initialLiveMode ? '' : INITIAL_CONVERSATIONS[0].id
+  );
+  const [platformUsers, setPlatformUsers] = useState<PlatformUser[]>(
+    initialLiveMode ? [] : INITIAL_USERS
+  );
 
   useEffect(() => {
     const root = document.documentElement;
@@ -131,44 +149,53 @@ export default function App() {
 
             const liveOpps = await fetchLiveOpportunities(client);
             if (!active) return;
-            if (liveOpps.length > 0) {
-              setOpportunities(liveOpps);
-            }
+            // Authoritative live result (empty array if database has no published records yet)
+            setOpportunities(liveOpps);
 
             if (liveProfile) {
               const [liveSaved, liveInterests, liveConvs] = await Promise.all([
                 fetchLiveSavedOpportunityIds(client, liveProfile.id),
-                fetchLiveInterestRequests(client, liveOpps.length > 0 ? liveOpps : INITIAL_OPPORTUNITIES),
-                fetchLiveConversations(
-                  client,
-                  liveProfile.id,
-                  liveOpps.length > 0 ? liveOpps : INITIAL_OPPORTUNITIES
-                ),
+                fetchLiveInterestRequests(client, liveOpps),
+                fetchLiveConversations(client, liveProfile.id, liveOpps),
               ]);
 
               if (!active) return;
               setSavedIds(liveSaved);
               setInterestRequests(liveInterests);
               setConversations(liveConvs);
-              if (liveConvs.length > 0) {
-                setActiveConversationId(liveConvs[0].id);
-              }
+              setActiveConversationId((prev) =>
+                liveConvs.some((c) => c.id === prev) ? prev : liveConvs[0]?.id ?? ''
+              );
 
               if (liveProfile.role === 'admin') {
                 const liveUsers = await fetchLivePlatformUsers(client);
-                if (active && liveUsers.length > 0) {
+                if (active) {
                   setPlatformUsers(liveUsers);
                 }
+              } else {
+                setPlatformUsers([]);
               }
+            } else {
+              setSavedIds([]);
+              setInterestRequests([]);
+              setConversations([]);
+              setActiveConversationId('');
+              setPlatformUsers([]);
             }
           } catch (err) {
             console.error('Supabase sync error:', err instanceof Error ? err.message : 'Unknown error');
+            if (active) {
+              setCurrentUserId(null);
+              setCurrentRole(null);
+            }
           }
         };
 
         await refreshAllData();
 
-        const { data: authSub } = client.auth.onAuthStateChange(() => {
+        const { data: authSub } = client.auth.onAuthStateChange((event) => {
+          // INITIAL_SESSION was already hydrated by refreshAllData() above
+          if (event === 'INITIAL_SESSION') return;
           void refreshAllData();
         });
         unsubscribe = () => authSub.subscription.unsubscribe();
@@ -200,7 +227,13 @@ export default function App() {
     }
   };
 
-  const handleAuthSuccess = (role: AccountRole, details?: { name?: string; email?: string }) => {
+  const handleAuthSuccess = (
+    role: AccountRole,
+    details?: { id?: string; name?: string; email?: string }
+  ) => {
+    if (details?.id) {
+      setCurrentUserId(details.id);
+    }
     setCurrentRole(role);
     if (details?.name || details?.email) {
       setUserProfiles((prev) => ({
@@ -226,6 +259,11 @@ export default function App() {
     setCurrentUserId(null);
     setCurrentRole(null);
     if (isLiveSupabaseEnabled()) {
+      setSavedIds([]);
+      setInterestRequests([]);
+      setConversations([]);
+      setActiveConversationId('');
+      setPlatformUsers([]);
       void signOutLiveUser();
     }
   };
@@ -295,18 +333,50 @@ export default function App() {
     }
   };
 
-  const handleAddOpportunity = (newOpp: Opportunity) => {
+  const handleAddOpportunity = async (
+    newOpp: Opportunity,
+    files?: { coverFile?: File | null; documentFile?: File | null }
+  ): Promise<void> => {
     const client = getSupabaseBrowserClient();
     if (client && currentUserId) {
-      void createLiveOpportunity(client, currentUserId, newOpp)
-        .then((savedOpp) => {
-          setOpportunities((prev) => [savedOpp, ...prev]);
-        })
-        .catch((err) => {
-          console.error('Create opportunity error:', err instanceof Error ? err.message : err);
-        });
+      let savedOpp = await createLiveOpportunity(client, currentUserId, newOpp);
+
+      if (files?.coverFile) {
+        const { storagePath, publicUrl } = await uploadOpportunityCover(
+          client,
+          currentUserId,
+          savedOpp.id,
+          files.coverFile
+        );
+        savedOpp = {
+          ...savedOpp,
+          coverImagePath: storagePath,
+          image: publicUrl,
+        };
+      }
+
+      if (files?.documentFile) {
+        const uploadedDoc = await uploadOpportunityDocument(
+          client,
+          savedOpp.id,
+          currentUserId,
+          files.documentFile,
+          {
+            title: `${savedOpp.title} — Supporting Document`,
+            description: savedOpp.shortDescription,
+            accessLevel: 'approved_only',
+          }
+        );
+        savedOpp = {
+          ...savedOpp,
+          documents: [uploadedDoc, ...savedOpp.documents],
+        };
+      }
+
+      setOpportunities((prev) => [savedOpp, ...prev]);
       return;
     }
+
     setOpportunities((prev) => [newOpp, ...prev]);
   };
 
@@ -320,6 +390,12 @@ export default function App() {
     setOpportunities((prev) =>
       prev.map((o) => (o.id === oppId ? { ...o, ...updates } : o))
     );
+    const client = getSupabaseBrowserClient();
+    if (client && currentUserId) {
+      void updateLiveOpportunity(client, oppId, updates).catch((err) =>
+        console.error('Update opportunity error:', err instanceof Error ? err.message : err)
+      );
+    }
   };
 
   const handleUpdateVerification = (oppId: string, status: VerificationStatus) => {
@@ -385,6 +461,9 @@ export default function App() {
     const existing = conversations.find((c) => c.opportunityId === opp.id);
     if (existing) {
       setActiveConversationId(existing.id);
+      return;
+    }
+    if (isLiveSupabaseEnabled()) {
       return;
     }
     const newConv: Conversation = {
@@ -513,7 +592,9 @@ export default function App() {
         />
         <Route
           path={ROUTES.register}
-          element={<RegisterPage currentRole={currentRole} />}
+          element={
+            <RegisterPage currentRole={currentRole} onAuthSuccess={handleAuthSuccess} />
+          }
         />
         <Route
           path={ROUTES.forgotPassword}
@@ -526,6 +607,12 @@ export default function App() {
         <Route
           path={ROUTES.verifyEmail}
           element={<VerifyEmailPage currentRole={currentRole} />}
+        />
+        <Route
+          path={ROUTES.authCallback}
+          element={
+            <AuthCallbackPage currentRole={currentRole} onAuthSuccess={handleAuthSuccess} />
+          }
         />
 
         {/* PUBLIC UTILITY & AI PREVIEW WORKSPACE */}
@@ -557,6 +644,7 @@ export default function App() {
             <ProtectedRoute currentRole={currentRole} allowedRoles={['owner', 'admin']} isLoading={authHydrating}>
               <OwnerDashboardPage
                 user={userProfiles.owner}
+                currentUserId={currentUserId}
                 opportunities={opportunities}
                 interestRequests={interestRequests}
                 connectionsCount={conversations.length}

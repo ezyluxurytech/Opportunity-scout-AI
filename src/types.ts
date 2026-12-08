@@ -26,6 +26,7 @@ export interface AIAnalysisData {
 
 export interface Opportunity {
   id: string;
+  ownerId?: string;
   title: string;
   category: OpportunityCategory;
   sector: string;
@@ -38,6 +39,7 @@ export interface Opportunity {
   background: string;
   goalsAndRequirements: string;
   image: string;
+  coverImagePath?: string;
   imageAlt: string;
   ownerName: string;
   ownerLocation: string;
@@ -107,4 +109,14 @@ export interface UserProfile {
   preferredLocations: string[];
   ticketRange: string;
   plan: 'Free' | 'Investor Premium' | 'Investor Enterprise';
+}
+
+export interface UserNotification {
+  id: string;
+  type: string;
+  title: string;
+  body: string;
+  actionUrl?: string;
+  isRead: boolean;
+  createdAt: string;
 }

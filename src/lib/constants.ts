@@ -22,6 +22,7 @@ export const ROUTES = {
   pricing: '/pricing',
   login: '/login',
   register: '/register',
+  authCallback: '/auth/callback',
   forgotPassword: '/forgot-password',
   resetPassword: '/reset-password',
   verifyEmail: '/verify-email',

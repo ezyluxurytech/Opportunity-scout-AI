@@ -5,7 +5,7 @@ import type {
   DbPaymentPurpose,
   DbSubscriptionPlan,
   Json,
-} from '../src/lib/supabase/database.types';
+} from '../src/lib/supabase/database.types.js';
 
 /**
  * Server-Only Paystack Payment Gateway Module (Test Mode Enforced)

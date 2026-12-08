@@ -1,7 +1,7 @@
 import OpenAI from 'openai';
 import type { SupabaseClient } from '@supabase/supabase-js';
-import type { Database, Json } from '../src/lib/supabase/database.types';
-import { isConfiguredEnvValue } from './env';
+import type { Database, Json } from '../src/lib/supabase/database.types.js';
+import { isConfiguredEnvValue } from './env.js';
 
 /**
  * Server-Only OpenAI Integration Module (Sole AI Provider for OpportunityScout AI)

@@ -20,16 +20,50 @@ export const AIAnalysisWorkspacePage: React.FC<AIAnalysisWorkspacePageProps> = (
   const [searchParams, setSearchParams] = useSearchParams();
   const paramOppId = searchParams.get('opportunity');
 
-  const opportunity =
+  const opportunity: Opportunity | undefined =
     opportunities.find((o) => o.id === paramOppId) ?? opportunities[0];
 
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [showEditModal, setShowEditModal] = useState(false);
-  const [editTitle, setEditTitle] = useState(opportunity.title);
-  const [editSummary, setEditSummary] = useState(opportunity.shortDescription);
-  const [editDetails, setEditDetails] = useState(opportunity.fullDescription);
-  const [editFunding, setEditFunding] = useState(opportunity.fundingTarget);
+  const [editTitle, setEditTitle] = useState(opportunity?.title ?? '');
+  const [editSummary, setEditSummary] = useState(opportunity?.shortDescription ?? '');
+  const [editDetails, setEditDetails] = useState(opportunity?.fullDescription ?? '');
+  const [editFunding, setEditFunding] = useState(opportunity?.fundingTarget ?? '');
+
+  if (!opportunity) {
+    return (
+      <div className="min-h-screen flex items-center justify-center p-4 md:p-8 bg-light-surface dark:bg-dark-surface text-light-on-surface dark:text-dark-on-surface">
+        <main className="max-w-lg w-full bg-light-surface-container-lowest dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant rounded-lg p-8 shadow-sm flex flex-col items-center text-center gap-5">
+          <Link to={ROUTES.home}>
+            <BrandLogo variant="light" size="sm" />
+          </Link>
+          <div className="flex flex-col gap-2">
+            <h1 className="font-headline text-headline-sm">No Opportunity Selected</h1>
+            <p className="font-body text-body-md text-light-on-surface-variant dark:text-dark-on-surface-variant">
+              Submit or browse an opportunity first to run AI due-diligence analysis.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center justify-center gap-3">
+            <button
+              type="button"
+              onClick={() => navigate(-1)}
+              className="px-4 py-2.5 rounded border border-light-outline-variant text-label-lg cursor-pointer"
+            >
+              Go Back
+            </button>
+            <button
+              type="button"
+              onClick={() => navigate(ROUTES.discover)}
+              className="px-4 py-2.5 rounded bg-light-primary text-light-on-primary text-label-lg cursor-pointer"
+            >
+              Explore Opportunities
+            </button>
+          </div>
+        </main>
+      </div>
+    );
+  }
 
   const openEditor = () => {
     setEditTitle(opportunity.title);

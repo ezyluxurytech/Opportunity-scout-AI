@@ -1,14 +1,18 @@
 import React, { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
+import { IMAGES } from '../data/seed';
 import { AccountRole, Opportunity, UserProfile } from '../types';
 import { ROUTES } from '../lib/constants';
 import { DashboardSidebar, SidebarNavItem } from '../components/DashboardSidebar';
+import { ProfileSettingsPanel, ProfileUpdatePayload } from '../components/ProfileSettingsPanel';
 
 interface ScoutDashboardPageProps {
   user: UserProfile;
   opportunities: Opportunity[];
   darkMode: boolean;
   onToggleDarkMode: () => void;
+  onUpdateProfile: (updates: ProfileUpdatePayload) => Promise<void>;
+  onUploadAvatar: (file: File) => Promise<string>;
   onSwitchRole: (role: AccountRole) => void;
   onLogout: () => void;
 }
@@ -18,6 +22,8 @@ export const ScoutDashboardPage: React.FC<ScoutDashboardPageProps> = ({
   opportunities,
   darkMode,
   onToggleDarkMode,
+  onUpdateProfile,
+  onUploadAvatar,
   onSwitchRole,
   onLogout,
 }) => {
@@ -127,22 +133,16 @@ export const ScoutDashboardPage: React.FC<ScoutDashboardPageProps> = ({
       )}
 
       {activeNav === 'profile' && (
-        <section className="max-w-xl bg-white dark:bg-dark-surface-container border border-light-outline-variant rounded-md p-8 flex flex-col gap-5">
-          <h1 className="font-headline text-headline-md">Scout Profile</h1>
-          <p className="text-body-md text-light-on-surface-variant">
-            {user.name} · {user.organization} · {user.location}
-          </p>
-          <div className="pt-4 border-t border-light-outline-variant flex items-center justify-between">
-            <span className="text-body-md">Appearance Theme</span>
-            <button
-              type="button"
-              onClick={onToggleDarkMode}
-              className="px-4 py-2 rounded border border-light-outline-variant bg-light-surface-container-low text-label-lg cursor-pointer"
-            >
-              {darkMode ? 'Light Cream Mode' : 'Dark Charcoal Mode'}
-            </button>
-          </div>
-        </section>
+        <ProfileSettingsPanel
+          title="Scout Profile"
+          user={user}
+          fallbackAvatar={IMAGES.investorPortrait}
+          darkMode={darkMode}
+          darkModeLabels={{ light: 'Light Cream Mode', dark: 'Dark Charcoal Mode' }}
+          onToggleDarkMode={onToggleDarkMode}
+          onUpdateProfile={onUpdateProfile}
+          onUploadAvatar={onUploadAvatar}
+        />
       )}
     </DashboardSidebar>
   );

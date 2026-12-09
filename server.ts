@@ -16,14 +16,15 @@ const PORT = Number(process.env.PORT) || 3000;
  */
 async function startServer() {
   const app = createApiApp();
+  let viteMiddlewares: express.RequestHandler | null = null;
 
   if (process.env.NODE_ENV !== 'production') {
-    const { createServer: createViteServer } = await import('vite');
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: 'spa',
+    app.use((req, res, next) => {
+      if (viteMiddlewares) {
+        return viteMiddlewares(req, res, next);
+      }
+      return next();
     });
-    app.use(vite.middlewares);
   } else {
     const distPath = path.resolve(__dirname, 'dist');
     app.use(express.static(distPath));
@@ -32,9 +33,21 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  const httpServer = app.listen(PORT, '0.0.0.0', () => {
     console.log(`OpportunityScout AI server listening on http://localhost:${PORT}`);
   });
+
+  if (process.env.NODE_ENV !== 'production') {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: {
+        middlewareMode: true,
+        ws: { server: httpServer },
+      },
+      appType: 'spa',
+    });
+    viteMiddlewares = vite.middlewares;
+  }
 }
 
 startServer();

@@ -6,6 +6,7 @@ export interface RateLimitOptions {
   maxRequests: number;
   keyPrefix: string;
   keyGenerator?: (req: AuthenticatedRequest) => string;
+  errorMessage?: (retryAfterSec: number) => string;
 }
 
 interface BucketEntry {
@@ -56,7 +57,9 @@ export function createRateLimiter(options: RateLimitOptions) {
       res.setHeader('RateLimit-Limit', String(options.maxRequests));
       res.setHeader('RateLimit-Remaining', '0');
       res.status(429).json({
-        error: `Too many AI requests. Please wait ${retryAfterSec} seconds before trying again.`,
+        error: options.errorMessage
+          ? options.errorMessage(retryAfterSec)
+          : `Too many AI requests. Please wait ${retryAfterSec} seconds before trying again.`,
       });
       return;
     }

@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import express from 'express';
+import { z } from 'zod';
 import {
   createUserSupabaseClient,
   getPublicSupabaseConfig,
@@ -102,10 +103,110 @@ export function createApiApp(): express.Express {
     res.json(getServerSupabaseConfigStatus());
   });
 
+  const authRegisterRateLimiter = createRateLimiter({
+    windowMs: 15 * 60_000,
+    maxRequests: 10,
+    keyPrefix: 'auth-register',
+    keyGenerator: (req) => {
+      const forwarded = req.headers['x-forwarded-for'];
+      const forwardedIp = Array.isArray(forwarded)
+        ? forwarded[0]
+        : typeof forwarded === 'string'
+        ? forwarded.split(',')[0]?.trim()
+        : '';
+      return forwardedIp || req.ip || req.socket?.remoteAddress || 'anonymous';
+    },
+    errorMessage: (retryAfterSec) =>
+      `Too many registration attempts. Please wait ${retryAfterSec} seconds before trying again.`,
+  });
+
+  const serverRegisterSchema = z.object({
+    fullName: z.string().trim().min(2, 'Full name must be at least 2 characters.').max(120),
+    email: z.string().trim().toLowerCase().email('Please enter a valid email address.'),
+    password: z
+      .string()
+      .min(8, 'Password must be at least 8 characters.')
+      .max(128, 'Password must be 128 characters or fewer.')
+      .regex(/[A-Z]/, 'Password must include at least one uppercase letter.')
+      .regex(/[0-9]/, 'Password must include at least one number.'),
+    accountType: z.enum(['investor', 'owner'], {
+      error: 'Account type must be either investor or owner.',
+    }),
+    agreedToTerms: z.literal(true, {
+      error: 'You must agree to the Terms & Conditions and Privacy Policy.',
+    }),
+  });
+
   // Public Supabase browser config (Project URL + public anon key ONLY — NEVER service_role)
   app.get('/api/supabase/public-config', (_req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     res.json(getPublicSupabaseConfig());
+  });
+
+  // Server-side self-registration endpoint (Investor & Owner ONLY; strictly validated & rate-limited).
+  // Bypasses Supabase's 2-email/hr team-only built-in SMTP restriction by confirming newly created
+  // accounts on creation unless AUTH_REQUIRE_EMAIL_CONFIRMATION=true is explicitly enabled.
+  app.post('/api/auth/register', authRegisterRateLimiter, async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+
+    const parsed = serverRegisterSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: parsed.error.issues[0]?.message || 'Please check your registration details and try again.',
+      });
+    }
+
+    if (process.env.AUTH_REQUIRE_EMAIL_CONFIRMATION === 'true') {
+      return res.status(200).json({
+        autoConfirmed: false,
+        fallbackToClientSignup: true,
+      });
+    }
+
+    const adminClient = getSupabaseAdminClient();
+    if (!adminClient) {
+      return res.status(200).json({
+        autoConfirmed: false,
+        fallbackToClientSignup: true,
+      });
+    }
+
+    const { fullName, email, password, accountType } = parsed.data;
+    const { data, error } = await adminClient.auth.admin.createUser({
+      email,
+      password,
+      email_confirm: true,
+      user_metadata: {
+        full_name: fullName,
+        account_type: accountType,
+      },
+    });
+
+    if (error) {
+      const msg = (error.message || '').toLowerCase();
+      const code = (error.code || '').toLowerCase();
+      if (
+        code === 'email_exists' ||
+        code === 'user_already_exists' ||
+        msg.includes('already been registered') ||
+        msg.includes('already exists') ||
+        msg.includes('already registered')
+      ) {
+        return res.status(409).json({
+          error:
+            'An account with this email address already exists. Please sign in or reset your password.',
+        });
+      }
+
+      return res.status(400).json({
+        error: error.message || 'Unable to create your account right now. Please try again.',
+      });
+    }
+
+    return res.status(201).json({
+      autoConfirmed: true,
+      userId: data.user?.id ?? null,
+    });
   });
 
   // Protected runtime environment readiness check (names & booleans ONLY — ZERO secret values).

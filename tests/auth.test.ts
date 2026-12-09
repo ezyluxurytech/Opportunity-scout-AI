@@ -718,3 +718,93 @@ describe('Opportunity Document Upload Path, MIME/Size Validation & Cleanup', () 
   });
 });
 
+// ============================================================================
+// 7. SERVER-SIDE REGISTRATION, AUTH HYDRATION RACE & VITE HMR SAFETY TESTS
+// ============================================================================
+describe('Server-Side Self-Registration, Auth Hydration & Vite Middleware HMR Safety', () => {
+  it('attaches Vite WebSocket transport to the Express httpServer in middlewareMode', () => {
+    const serverEntry = readProjectFile('server.ts');
+    expect(serverEntry).toContain('middlewareMode: true');
+    expect(serverEntry).toContain('ws: { server: httpServer }');
+  });
+
+  it('awaits initSupabaseBrowserClient across AuthPages instead of relying on stale sync checks', () => {
+    const authPages = readProjectFile('src/pages/AuthPages.tsx');
+    expect(authPages).toContain('function useLiveSupabaseMode()');
+    const initCalls = authPages.match(/await initSupabaseBrowserClient\(\)/g) ?? [];
+    expect(initCalls.length).toBeGreaterThanOrEqual(7);
+  });
+
+  it('validates POST /api/auth/register inputs, blocks admin/scout escalation, and supports email-confirmation fallback', async () => {
+    const app = createApiApp();
+    const server = app.listen(0);
+    const addr = server.address();
+    const port = typeof addr === 'object' && addr ? addr.port : 0;
+    const baseUrl = `http://127.0.0.1:${port}`;
+    const prevRequireConfirm = process.env.AUTH_REQUIRE_EMAIL_CONFIRMATION;
+
+    try {
+      // 1. Rejects privileged role escalation attempts ('admin' and 'scout')
+      for (const badRole of ['admin', 'scout']) {
+        const res = await fetch(`${baseUrl}/api/auth/register`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            fullName: 'Test User',
+            email: 'escalation@example.com',
+            password: 'Password1',
+            accountType: badRole,
+            agreedToTerms: true,
+          }),
+        });
+        expect(res.status).toBe(400);
+        const body = (await res.json()) as { error?: string };
+        expect(body.error).toBeDefined();
+      }
+
+      // 2. Rejects weak passwords & unchecked terms
+      const weakRes = await fetch(`${baseUrl}/api/auth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          fullName: 'Test User',
+          email: 'weak@example.com',
+          password: 'short',
+          accountType: 'investor',
+          agreedToTerms: true,
+        }),
+      });
+      expect(weakRes.status).toBe(400);
+
+      // 3. Respects AUTH_REQUIRE_EMAIL_CONFIRMATION=true by instructing client fallback
+      process.env.AUTH_REQUIRE_EMAIL_CONFIRMATION = 'true';
+      const fallbackRes = await fetch(`${baseUrl}/api/auth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          fullName: 'Adaeze Okonkwo',
+          email: 'adaeze@example.com',
+          password: 'Password1',
+          accountType: 'owner',
+          agreedToTerms: true,
+        }),
+      });
+      expect(fallbackRes.status).toBe(200);
+      const fallbackBody = (await fallbackRes.json()) as {
+        autoConfirmed?: boolean;
+        fallbackToClientSignup?: boolean;
+      };
+      expect(fallbackBody.autoConfirmed).toBe(false);
+      expect(fallbackBody.fallbackToClientSignup).toBe(true);
+    } finally {
+      if (prevRequireConfirm === undefined) {
+        delete process.env.AUTH_REQUIRE_EMAIL_CONFIRMATION;
+      } else {
+        process.env.AUTH_REQUIRE_EMAIL_CONFIRMATION = prevRequireConfirm;
+      }
+      server.close();
+    }
+  });
+});
+
+

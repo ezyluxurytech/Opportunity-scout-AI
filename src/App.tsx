@@ -68,8 +68,10 @@ import {
   updateLiveInvestorFocusSectors,
   updateLiveOpportunity,
   updateLiveOpportunityVerification,
+  updateLiveUserProfile,
   uploadOpportunityCover,
   uploadOpportunityDocument,
+  uploadUserAvatar,
 } from './services/supabaseData';
 
 const ScrollToTop: React.FC = () => {
@@ -427,6 +429,62 @@ export default function App() {
     }
   };
 
+  const handleUpdateProfile = async (
+    role: AccountRole,
+    updates: { name?: string; organization?: string; location?: string }
+  ): Promise<void> => {
+    const client = getSupabaseBrowserClient();
+    if (client && currentUserId) {
+      await updateLiveUserProfile(client, currentUserId, {
+        fullName: updates.name,
+        organization: updates.organization,
+        location: updates.location,
+      });
+    }
+
+    setUserProfiles((prev) => ({
+      ...prev,
+      [role]: {
+        ...prev[role],
+        name: updates.name?.trim() || prev[role].name,
+        organization:
+          typeof updates.organization === 'string'
+            ? updates.organization.trim() || prev[role].organization
+            : prev[role].organization,
+        location:
+          typeof updates.location === 'string'
+            ? updates.location.trim() || prev[role].location
+            : prev[role].location,
+      },
+    }));
+  };
+
+  const handleUploadAvatar = async (role: AccountRole, file: File): Promise<string> => {
+    const client = getSupabaseBrowserClient();
+    let avatarUrl: string;
+
+    if (client && currentUserId) {
+      avatarUrl = await uploadUserAvatar(client, currentUserId, file);
+    } else {
+      avatarUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ''));
+        reader.onerror = () => reject(new Error('Unable to read the selected image file.'));
+        reader.readAsDataURL(file);
+      });
+    }
+
+    setUserProfiles((prev) => ({
+      ...prev,
+      [role]: {
+        ...prev[role],
+        avatarUrl,
+      },
+    }));
+
+    return avatarUrl;
+  };
+
   const handleSendMessage = (conversationId: string, text: string, attachment?: string) => {
     const time = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
     setConversations((prev) =>
@@ -652,6 +710,8 @@ export default function App() {
                 onToggleDarkMode={() => setDarkMode((prev) => !prev)}
                 onAddOpportunity={handleAddOpportunity}
                 onUpdateInterestStatus={handleUpdateInterestStatus}
+                onUpdateProfile={(updates) => handleUpdateProfile('owner', updates)}
+                onUploadAvatar={(file) => handleUploadAvatar('owner', file)}
                 onSwitchRole={handleSwitchRole}
                 onLogout={handleLogout}
               />
@@ -672,6 +732,8 @@ export default function App() {
                 onToggleDarkMode={() => setDarkMode((prev) => !prev)}
                 onUpdatePreferences={handleUpdatePreferences}
                 onToggleSave={handleToggleSave}
+                onUpdateProfile={(updates) => handleUpdateProfile('investor', updates)}
+                onUploadAvatar={(file) => handleUploadAvatar('investor', file)}
                 onSwitchRole={handleSwitchRole}
                 onLogout={handleLogout}
               />
@@ -688,6 +750,8 @@ export default function App() {
                 opportunities={opportunities}
                 darkMode={darkMode}
                 onToggleDarkMode={() => setDarkMode((prev) => !prev)}
+                onUpdateProfile={(updates) => handleUpdateProfile('scout', updates)}
+                onUploadAvatar={(file) => handleUploadAvatar('scout', file)}
                 onSwitchRole={handleSwitchRole}
                 onLogout={handleLogout}
               />
@@ -707,6 +771,8 @@ export default function App() {
                 onToggleDarkMode={() => setDarkMode((prev) => !prev)}
                 onUpdateVerification={handleUpdateVerification}
                 onToggleUserStatus={handleToggleUserStatus}
+                onUpdateProfile={(updates) => handleUpdateProfile('admin', updates)}
+                onUploadAvatar={(file) => handleUploadAvatar('admin', file)}
                 onSwitchRole={handleSwitchRole}
                 onLogout={handleLogout}
               />

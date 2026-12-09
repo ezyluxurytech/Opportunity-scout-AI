@@ -103,6 +103,24 @@ function useCooldownTimer(initialSeconds = 0) {
   };
 }
 
+function useLiveSupabaseMode(): boolean {
+  const [live, setLive] = useState<boolean>(() => isLiveSupabaseEnabled());
+
+  useEffect(() => {
+    let active = true;
+    void initSupabaseBrowserClient().then((client) => {
+      if (active) {
+        setLive(Boolean(client));
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  return live;
+}
+
 /* ============================================================================
    1. LOGIN PAGE (/login)
    ============================================================================ */
@@ -135,7 +153,7 @@ export const LoginPage: React.FC<AuthLoginProps> = ({ currentRole, onAuthSuccess
 
   const submitLockRef = useRef(false);
   const resendCooldown = useCooldownTimer(0);
-  const liveSupabase = isLiveSupabaseEnabled();
+  const liveSupabase = useLiveSupabaseMode();
 
   // Handle any OAuth error query/hash parameters redirected directly to /login
   useEffect(() => {
@@ -182,7 +200,8 @@ export const LoginPage: React.FC<AuthLoginProps> = ({ currentRole, onAuthSuccess
     submitLockRef.current = true;
     setIsSubmitting(true);
 
-    if (liveSupabase) {
+    const liveClient = await initSupabaseBrowserClient();
+    if (liveClient) {
       try {
         const liveProfile = await signInLiveUser(parsed.data.email, parsed.data.password);
         onAuthSuccess(liveProfile.role, {
@@ -244,7 +263,8 @@ export const LoginPage: React.FC<AuthLoginProps> = ({ currentRole, onAuthSuccess
     if (isGoogleLoading || isSubmitting) return;
     setAuthError(null);
     setGoogleNotice(false);
-    if (!liveSupabase) {
+    const liveClient = await initSupabaseBrowserClient();
+    if (!liveClient) {
       setGoogleNotice(true);
       return;
     }
@@ -494,7 +514,7 @@ export const RegisterPage: React.FC<AuthRegisterProps> = ({ currentRole, onAuthS
   const [googleNotice, setGoogleNotice] = useState(false);
 
   const submitLockRef = useRef(false);
-  const liveSupabase = isLiveSupabaseEnabled();
+  const liveSupabase = useLiveSupabaseMode();
 
   useEffect(() => {
     if (currentRole) {
@@ -536,7 +556,8 @@ export const RegisterPage: React.FC<AuthRegisterProps> = ({ currentRole, onAuthS
     submitLockRef.current = true;
     setIsSubmitting(true);
 
-    if (liveSupabase) {
+    const liveClient = await initSupabaseBrowserClient();
+    if (liveClient) {
       try {
         const result = await signUpLiveUser({
           email: parsed.data.email,
@@ -545,13 +566,20 @@ export const RegisterPage: React.FC<AuthRegisterProps> = ({ currentRole, onAuthS
           accountType: parsed.data.accountType,
         });
 
-        if (!result.needsEmailConfirmation && result.authProfile) {
-          onAuthSuccess?.(result.authProfile.role, {
-            id: result.authProfile.id,
-            name: result.authProfile.profile.name,
-            email: result.authProfile.profile.email,
-          });
-          navigate(getDashboardRouteForRole(result.authProfile.role), { replace: true });
+        if (!result.needsEmailConfirmation) {
+          if (result.authProfile) {
+            onAuthSuccess?.(result.authProfile.role, {
+              id: result.authProfile.id,
+              name: result.authProfile.profile.name,
+              email: result.authProfile.profile.email,
+            });
+            navigate(getDashboardRouteForRole(result.authProfile.role), { replace: true });
+          } else {
+            navigate(ROUTES.login, {
+              state: { emailVerified: true },
+              replace: true,
+            });
+          }
           return;
         }
 
@@ -591,7 +619,8 @@ export const RegisterPage: React.FC<AuthRegisterProps> = ({ currentRole, onAuthS
     if (isGoogleLoading || isSubmitting) return;
     setSubmitError(null);
     setGoogleNotice(false);
-    if (!liveSupabase) {
+    const liveClient = await initSupabaseBrowserClient();
+    if (!liveClient) {
       setGoogleNotice(true);
       return;
     }
@@ -946,7 +975,8 @@ export const ForgotPasswordPage: React.FC<{ currentRole: AccountRole | null }> =
     setError(null);
 
     try {
-      if (isLiveSupabaseEnabled()) {
+      const liveClient = await initSupabaseBrowserClient();
+      if (liveClient) {
         await requestPasswordResetLive(targetEmail);
       }
       setSubmitted(true);
@@ -1110,11 +1140,6 @@ export const ResetPasswordPage: React.FC<{ currentRole: AccountRole | null }> = 
   const submitLockRef = useRef(false);
 
   useEffect(() => {
-    if (!isLiveSupabaseEnabled()) {
-      setRecoveryState('ready');
-      return;
-    }
-
     let active = true;
     let unsubscribe: (() => void) | null = null;
 
@@ -1136,8 +1161,9 @@ export const ResetPasswordPage: React.FC<{ currentRole: AccountRole | null }> = 
       }
 
       const client = await initSupabaseBrowserClient();
-      if (!client || !active) {
-        if (active) setRecoveryState('invalid');
+      if (!active) return;
+      if (!client) {
+        setRecoveryState('ready');
         return;
       }
 
@@ -1416,7 +1442,8 @@ export const VerifyEmailPage: React.FC<{ currentRole: AccountRole | null }> = ({
     setIsResending(true);
 
     try {
-      if (isLiveSupabaseEnabled()) {
+      const liveClient = await initSupabaseBrowserClient();
+      if (liveClient) {
         await resendVerificationEmailLive(targetEmail);
       }
       setResent(true);
@@ -1550,10 +1577,10 @@ export const AuthCallbackPage: React.FC<AuthLoginProps> = ({ currentRole, onAuth
     let active = true;
 
     const finalize = async () => {
-      if (!isLiveSupabaseEnabled()) {
-        if (active) {
-          navigate(ROUTES.login, { replace: true });
-        }
+      const liveClient = await initSupabaseBrowserClient();
+      if (!active) return;
+      if (!liveClient) {
+        navigate(ROUTES.login, { replace: true });
         return;
       }
 

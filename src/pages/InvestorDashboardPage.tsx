@@ -6,6 +6,7 @@ import { ROUTES } from '../lib/constants';
 import { requestInvestorMatchRationale } from '../services/ai';
 import { DashboardSidebar, SidebarNavItem } from '../components/DashboardSidebar';
 import { SafeImage } from '../components/SafeImage';
+import { ProfileSettingsPanel, ProfileUpdatePayload } from '../components/ProfileSettingsPanel';
 
 interface InvestorDashboardPageProps {
   user: UserProfile;
@@ -16,6 +17,8 @@ interface InvestorDashboardPageProps {
   onToggleDarkMode: () => void;
   onUpdatePreferences: (sectors: string[]) => void;
   onToggleSave: (id: string) => void;
+  onUpdateProfile: (updates: ProfileUpdatePayload) => Promise<void>;
+  onUploadAvatar: (file: File) => Promise<string>;
   onSwitchRole: (role: AccountRole) => void;
   onLogout: () => void;
 }
@@ -29,6 +32,8 @@ export const InvestorDashboardPage: React.FC<InvestorDashboardPageProps> = ({
   onToggleDarkMode,
   onUpdatePreferences,
   onToggleSave,
+  onUpdateProfile,
+  onUploadAvatar,
   onSwitchRole,
   onLogout,
 }) => {
@@ -391,29 +396,16 @@ export const InvestorDashboardPage: React.FC<InvestorDashboardPageProps> = ({
       )}
 
       {(activeNav === 'profile' || activeNav === 'settings') && (
-        <section className="max-w-xl bg-light-surface-container-lowest dark:bg-dark-surface-container border border-light-outline-variant rounded-md p-8 flex flex-col gap-5">
-          <h1 className="font-headline text-headline-md">
-            {activeNav === 'profile' ? 'Investor Profile' : 'Settings'}
-          </h1>
-          <div className="flex items-center gap-4">
-            <SafeImage src={IMAGES.investorPortrait} alt={user.name} className="w-16 h-16 rounded-full object-cover border border-light-outline-variant" />
-            <div>
-              <p className="text-title-lg">{user.name}</p>
-              <p className="text-body-sm text-light-on-surface-variant">{user.organization} · {user.location}</p>
-              <p className="text-body-sm text-light-on-surface-variant">Plan: {user.plan}</p>
-            </div>
-          </div>
-          <div className="pt-4 border-t border-light-outline-variant flex items-center justify-between">
-            <span className="text-body-md">Appearance Theme</span>
-            <button
-              type="button"
-              onClick={onToggleDarkMode}
-              className="px-4 py-2 rounded border border-light-outline-variant bg-light-surface-container-low text-label-lg cursor-pointer"
-            >
-              {darkMode ? 'Light Ivory Mode' : 'Dark Espresso Mode'}
-            </button>
-          </div>
-        </section>
+        <ProfileSettingsPanel
+          title={activeNav === 'profile' ? 'Investor Profile' : 'Settings'}
+          user={user}
+          fallbackAvatar={IMAGES.investorPortrait}
+          subtitleExtra={`Plan: ${user.plan}`}
+          darkMode={darkMode}
+          onToggleDarkMode={onToggleDarkMode}
+          onUpdateProfile={onUpdateProfile}
+          onUploadAvatar={onUploadAvatar}
+        />
       )}
     </DashboardSidebar>
   );

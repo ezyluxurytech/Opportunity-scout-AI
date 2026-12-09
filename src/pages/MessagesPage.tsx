@@ -25,7 +25,8 @@ export const MessagesPage: React.FC<MessagesPageProps> = ({
   onCreateConversation,
 }) => {
   const navigate = useNavigate();
-  const active = conversations.find((c) => c.id === activeConversationId) ?? conversations[0];
+  const active: Conversation | undefined =
+    conversations.find((c) => c.id === activeConversationId) ?? conversations[0];
   const [draft, setDraft] = useState('');
   const [attachment, setAttachment] = useState<string | null>(null);
   const [showNewModal, setShowNewModal] = useState(false);
@@ -41,6 +42,7 @@ export const MessagesPage: React.FC<MessagesPageProps> = ({
 
   const handleSend = (e: React.FormEvent) => {
     e.preventDefault();
+    if (!active) return;
     if (!draft.trim() && !attachment) return;
     onSendMessage(active.id, draft.trim() || `Shared attachment: ${attachment}`, attachment ?? undefined);
     setDraft('');
@@ -83,170 +85,244 @@ export const MessagesPage: React.FC<MessagesPageProps> = ({
               <span className="material-symbols-outlined text-[20px]" aria-hidden="true">add</span>
             </button>
           </header>
-          <div className="flex flex-col divide-y divide-light-outline-variant dark:divide-dark-outline-variant">
-            {conversations.map((conv) => {
-              const isActive = conv.id === active.id;
-              return (
-                <button
-                  key={conv.id}
-                  type="button"
-                  onClick={() => onSelectConversation(conv.id)}
-                  className={`p-4 text-left flex items-center gap-3 transition-colors cursor-pointer ${
-                    isActive
-                      ? 'bg-light-surface-container-lowest dark:bg-dark-surface-container font-semibold'
-                      : 'hover:bg-light-surface-container dark:hover:bg-dark-surface-container-high'
-                  }`}
-                >
-                  {conv.partnerAvatar ? (
-                    <SafeImage
-                      src={conv.partnerAvatar}
-                      alt={conv.partnerName}
-                      className="w-10 h-10 rounded-full object-cover shrink-0 border border-light-outline-variant"
-                    />
-                  ) : (
-                    <div className="w-10 h-10 rounded-full bg-light-secondary-container text-light-on-secondary-container flex items-center justify-center font-body text-label-lg shrink-0">
-                      {conv.partnerInitials || conv.partnerName.slice(0, 2).toUpperCase()}
+          <div className="flex flex-col divide-y divide-light-outline-variant dark:divide-dark-outline-variant flex-1">
+            {conversations.length === 0 ? (
+              <div className="p-6 text-center flex flex-col items-center justify-center gap-2 text-light-on-surface-variant dark:text-dark-on-surface-variant flex-1">
+                <span className="material-symbols-outlined text-[28px] opacity-70" aria-hidden="true">
+                  forum
+                </span>
+                <p className="font-body text-label-lg text-light-on-surface dark:text-dark-on-surface">
+                  No conversations yet
+                </p>
+                <p className="font-body text-body-sm">
+                  Approved introductions and investor threads will appear here.
+                </p>
+              </div>
+            ) : (
+              conversations.map((conv) => {
+                const isActive = active ? conv.id === active.id : false;
+                return (
+                  <button
+                    key={conv.id}
+                    type="button"
+                    onClick={() => onSelectConversation(conv.id)}
+                    className={`p-4 text-left flex items-center gap-3 transition-colors cursor-pointer ${
+                      isActive
+                        ? 'bg-light-surface-container-lowest dark:bg-dark-surface-container font-semibold'
+                        : 'hover:bg-light-surface-container dark:hover:bg-dark-surface-container-high'
+                    }`}
+                  >
+                    {conv.partnerAvatar ? (
+                      <SafeImage
+                        src={conv.partnerAvatar}
+                        alt={conv.partnerName}
+                        className="w-10 h-10 rounded-full object-cover shrink-0 border border-light-outline-variant"
+                      />
+                    ) : (
+                      <div className="w-10 h-10 rounded-full bg-light-secondary-container text-light-on-secondary-container flex items-center justify-center font-body text-label-lg shrink-0">
+                        {conv.partnerInitials || conv.partnerName.slice(0, 2).toUpperCase()}
+                      </div>
+                    )}
+                    <div className="min-w-0 flex-1">
+                      <p className="font-body text-label-lg text-light-on-surface dark:text-dark-on-surface truncate">
+                        {conv.partnerName}
+                      </p>
+                      <p
+                        className={`font-body text-body-sm ${
+                          conv.online ? 'text-success font-medium' : 'text-light-on-surface-variant'
+                        }`}
+                      >
+                        {conv.online ? 'Online' : conv.lastSeen}
+                      </p>
                     </div>
-                  )}
-                  <div className="min-w-0 flex-1">
-                    <p className="font-body text-label-lg text-light-on-surface dark:text-dark-on-surface truncate">
-                      {conv.partnerName}
-                    </p>
-                    <p
-                      className={`font-body text-body-sm ${
-                        conv.online ? 'text-success font-medium' : 'text-light-on-surface-variant'
-                      }`}
-                    >
-                      {conv.online ? 'Online' : conv.lastSeen}
-                    </p>
-                  </div>
-                </button>
-              );
-            })}
+                  </button>
+                );
+              })
+            )}
           </div>
         </aside>
 
         {/* Center: Active Chat */}
         <section className="lg:col-span-6 flex flex-col justify-between bg-light-surface-container-lowest dark:bg-dark-surface-container">
-          <header className="p-4 border-b border-light-outline-variant dark:border-dark-outline-variant flex items-center gap-3">
-            {active.partnerAvatar ? (
-              <SafeImage
-                src={active.partnerAvatar}
-                alt={active.partnerName}
-                className="w-10 h-10 rounded-full object-cover border border-light-outline-variant"
-              />
-            ) : (
-              <div className="w-10 h-10 rounded-full bg-light-secondary-container text-light-on-secondary-container flex items-center justify-center font-body text-label-lg">
-                {active.partnerInitials || active.partnerName.slice(0, 2).toUpperCase()}
-              </div>
-            )}
-            <div>
-              <h2 className="font-body text-title-md text-light-on-surface dark:text-dark-on-surface">
-                {active.partnerName}
-              </h2>
-              <p className={`font-body text-body-sm ${active.online ? 'text-success' : 'text-light-on-surface-variant'}`}>
-                {active.online ? 'Online' : `Last active ${active.lastSeen}`}
-              </p>
-            </div>
-          </header>
-
-          <div className="flex-1 p-6 flex flex-col gap-4 overflow-y-auto max-h-[440px]">
-            {active.messages.map((msg) => (
-              <div
-                key={msg.id}
-                className={`max-w-md rounded-lg px-4 py-3 ${
-                  msg.sender === 'me'
-                    ? 'self-end bg-light-primary text-light-on-primary'
-                    : 'self-start bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant text-light-on-surface dark:text-dark-on-surface'
-                }`}
-              >
-                <p className="font-body text-body-md">{msg.text}</p>
-                {msg.attachment && (
-                  <p className="mt-1.5 text-body-sm underline flex items-center gap-1">
-                    <span className="material-symbols-outlined text-[15px]">attach_file</span>
-                    {msg.attachment}
-                  </p>
+          {active ? (
+            <>
+              <header className="p-4 border-b border-light-outline-variant dark:border-dark-outline-variant flex items-center gap-3">
+                {active.partnerAvatar ? (
+                  <SafeImage
+                    src={active.partnerAvatar}
+                    alt={active.partnerName}
+                    className="w-10 h-10 rounded-full object-cover border border-light-outline-variant"
+                  />
+                ) : (
+                  <div className="w-10 h-10 rounded-full bg-light-secondary-container text-light-on-secondary-container flex items-center justify-center font-body text-label-lg">
+                    {active.partnerInitials || active.partnerName.slice(0, 2).toUpperCase()}
+                  </div>
                 )}
-                <p
-                  className={`font-mono text-label-sm text-right mt-1 tabular-nums ${
-                    msg.sender === 'me' ? 'text-light-on-primary-container' : 'text-light-on-surface-variant'
-                  }`}
-                >
-                  {msg.timestamp}
+                <div>
+                  <h2 className="font-body text-title-md text-light-on-surface dark:text-dark-on-surface">
+                    {active.partnerName}
+                  </h2>
+                  <p className={`font-body text-body-sm ${active.online ? 'text-success' : 'text-light-on-surface-variant'}`}>
+                    {active.online ? 'Online' : `Last active ${active.lastSeen}`}
+                  </p>
+                </div>
+              </header>
+
+              <div className="flex-1 p-6 flex flex-col gap-4 overflow-y-auto max-h-[440px]">
+                {active.messages.length === 0 ? (
+                  <div className="flex-1 flex items-center justify-center text-center text-body-sm text-light-on-surface-variant">
+                    Send your first message to start this conversation.
+                  </div>
+                ) : (
+                  active.messages.map((msg) => (
+                    <div
+                      key={msg.id}
+                      className={`max-w-md rounded-lg px-4 py-3 ${
+                        msg.sender === 'me'
+                          ? 'self-end bg-light-primary text-light-on-primary'
+                          : 'self-start bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant text-light-on-surface dark:text-dark-on-surface'
+                      }`}
+                    >
+                      <p className="font-body text-body-md">{msg.text}</p>
+                      {msg.attachment && (
+                        <p className="mt-1.5 text-body-sm underline flex items-center gap-1">
+                          <span className="material-symbols-outlined text-[15px]">attach_file</span>
+                          {msg.attachment}
+                        </p>
+                      )}
+                      <p
+                        className={`font-mono text-label-sm text-right mt-1 tabular-nums ${
+                          msg.sender === 'me' ? 'text-light-on-primary-container' : 'text-light-on-surface-variant'
+                        }`}
+                      >
+                        {msg.timestamp}
+                      </p>
+                    </div>
+                  ))
+                )}
+              </div>
+
+              <form onSubmit={handleSend} className="p-4 border-t border-light-outline-variant dark:border-dark-outline-variant flex flex-col gap-2">
+                {attachment && (
+                  <div className="flex items-center justify-between bg-light-surface-container-low px-3 py-1.5 rounded text-body-sm">
+                    <span>Attached: {attachment}</span>
+                    <button type="button" onClick={() => setAttachment(null)} className="text-light-primary font-semibold cursor-pointer">
+                      Remove
+                    </button>
+                  </div>
+                )}
+                <div className="flex items-center gap-3">
+                  <input
+                    type="text"
+                    value={draft}
+                    onChange={(e) => setDraft(e.target.value)}
+                    placeholder="Type a message..."
+                    aria-label="Type a message"
+                    className="flex-1 px-4 py-2.5 rounded-full bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant text-body-md text-light-on-surface dark:text-dark-on-surface placeholder:text-light-outline focus:border-light-primary focus:ring-1 focus:ring-light-primary outline-none"
+                  />
+                  <button
+                    type="button"
+                    aria-label="Attach file"
+                    onClick={() => setAttachment('Investment_Terms_Draft.pdf')}
+                    className="w-10 h-10 rounded-full hover:bg-light-surface-container-low flex items-center justify-center text-light-on-surface-variant cursor-pointer"
+                  >
+                    <span className="material-symbols-outlined text-[20px]" aria-hidden="true">attach_file</span>
+                  </button>
+                  <button
+                    type="submit"
+                    aria-label="Send message"
+                    className="w-10 h-10 rounded-full bg-light-primary text-light-on-primary hover:bg-light-primary-container flex items-center justify-center cursor-pointer"
+                  >
+                    <span className="material-symbols-outlined text-[20px]" aria-hidden="true">send</span>
+                  </button>
+                </div>
+              </form>
+            </>
+          ) : (
+            <div className="flex-1 flex flex-col items-center justify-center p-10 text-center gap-4">
+              <div className="w-14 h-14 rounded-full bg-light-surface-container-low dark:bg-dark-surface-container-low flex items-center justify-center text-light-primary dark:text-dark-primary">
+                <span className="material-symbols-outlined text-[28px]" aria-hidden="true">
+                  chat_bubble_outline
+                </span>
+              </div>
+              <div className="max-w-sm flex flex-col gap-1.5">
+                <h2 className="font-headline text-headline-sm text-light-on-surface dark:text-dark-on-surface">
+                  No Active Conversation
+                </h2>
+                <p className="font-body text-body-md text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                  Once an investor interest request is approved or you start a new thread, your private deal messages will appear here.
                 </p>
               </div>
-            ))}
-          </div>
-
-          <form onSubmit={handleSend} className="p-4 border-t border-light-outline-variant dark:border-dark-outline-variant flex flex-col gap-2">
-            {attachment && (
-              <div className="flex items-center justify-between bg-light-surface-container-low px-3 py-1.5 rounded text-body-sm">
-                <span>Attached: {attachment}</span>
-                <button type="button" onClick={() => setAttachment(null)} className="text-light-primary font-semibold cursor-pointer">
-                  Remove
+              <div className="flex flex-wrap items-center justify-center gap-3 pt-2">
+                {opportunities.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setShowNewModal(true)}
+                    className="px-4 py-2.5 rounded bg-light-primary text-light-on-primary text-label-lg cursor-pointer"
+                  >
+                    Start Conversation
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => navigate(ROUTES.discover)}
+                  className="px-4 py-2.5 rounded border border-light-outline-variant text-label-lg text-light-on-surface dark:text-dark-on-surface hover:bg-light-surface-container-low cursor-pointer"
+                >
+                  Explore Opportunities
                 </button>
               </div>
-            )}
-            <div className="flex items-center gap-3">
-              <input
-                type="text"
-                value={draft}
-                onChange={(e) => setDraft(e.target.value)}
-                placeholder="Type a message..."
-                aria-label="Type a message"
-                className="flex-1 px-4 py-2.5 rounded-full bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant text-body-md text-light-on-surface dark:text-dark-on-surface placeholder:text-light-outline focus:border-light-primary focus:ring-1 focus:ring-light-primary outline-none"
-              />
-              <button
-                type="button"
-                aria-label="Attach file"
-                onClick={() => setAttachment('Investment_Terms_Draft.pdf')}
-                className="w-10 h-10 rounded-full hover:bg-light-surface-container-low flex items-center justify-center text-light-on-surface-variant cursor-pointer"
-              >
-                <span className="material-symbols-outlined text-[20px]" aria-hidden="true">attach_file</span>
-              </button>
-              <button
-                type="submit"
-                aria-label="Send message"
-                className="w-10 h-10 rounded-full bg-light-primary text-light-on-primary hover:bg-light-primary-container flex items-center justify-center cursor-pointer"
-              >
-                <span className="material-symbols-outlined text-[20px]" aria-hidden="true">send</span>
-              </button>
             </div>
-          </form>
+          )}
         </section>
 
         {/* Right: Opportunity Context */}
         <aside className="lg:col-span-3 border-l border-light-outline-variant dark:border-dark-outline-variant bg-light-surface-container-low dark:bg-dark-surface-container-low p-5 flex flex-col gap-4">
-          <SafeImage
-            src={active.opportunityImage}
-            alt={active.opportunityTitle}
-            fallbackTitle={active.opportunityTitle}
-            className="w-full h-36 object-cover rounded-md border border-light-outline-variant"
-          />
-          <div>
-            <h3 className="font-body text-title-md text-light-on-surface dark:text-dark-on-surface">
-              {active.opportunityTitle}
-            </h3>
-            <p className="font-body text-body-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">
-              {active.partnerName}
-            </p>
-          </div>
-          <div className="flex flex-col gap-2.5 pt-2">
-            <button
-              type="button"
-              onClick={() => navigate(ROUTES.opportunityDetails(active.opportunityId))}
-              className="w-full py-2.5 px-4 rounded bg-light-surface-container-lowest dark:bg-dark-surface-container border border-light-outline-variant text-light-on-surface dark:text-dark-on-surface hover:bg-light-surface-container font-body text-label-lg cursor-pointer"
-            >
-              View Opportunity
-            </button>
-            <button
-              type="button"
-              onClick={() => navigate(ROUTES.opportunityDetails(active.opportunityId))}
-              className="w-full py-2.5 px-4 rounded bg-light-surface-container-lowest dark:bg-dark-surface-container border border-light-outline-variant text-light-on-surface dark:text-dark-on-surface hover:bg-light-surface-container font-body text-label-lg cursor-pointer"
-            >
-              Documents
-            </button>
-          </div>
+          {active ? (
+            <>
+              <SafeImage
+                src={active.opportunityImage}
+                alt={active.opportunityTitle}
+                fallbackTitle={active.opportunityTitle}
+                className="w-full h-36 object-cover rounded-md border border-light-outline-variant"
+              />
+              <div>
+                <h3 className="font-body text-title-md text-light-on-surface dark:text-dark-on-surface">
+                  {active.opportunityTitle}
+                </h3>
+                <p className="font-body text-body-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                  {active.partnerName}
+                </p>
+              </div>
+              <div className="flex flex-col gap-2.5 pt-2">
+                <button
+                  type="button"
+                  onClick={() => navigate(ROUTES.opportunityDetails(active.opportunityId))}
+                  className="w-full py-2.5 px-4 rounded bg-light-surface-container-lowest dark:bg-dark-surface-container border border-light-outline-variant text-light-on-surface dark:text-dark-on-surface hover:bg-light-surface-container font-body text-label-lg cursor-pointer"
+                >
+                  View Opportunity
+                </button>
+                <button
+                  type="button"
+                  onClick={() => navigate(ROUTES.opportunityDetails(active.opportunityId))}
+                  className="w-full py-2.5 px-4 rounded bg-light-surface-container-lowest dark:bg-dark-surface-container border border-light-outline-variant text-light-on-surface dark:text-dark-on-surface hover:bg-light-surface-container font-body text-label-lg cursor-pointer"
+                >
+                  Documents
+                </button>
+              </div>
+            </>
+          ) : (
+            <div className="flex-1 flex flex-col items-center justify-center text-center gap-2 text-light-on-surface-variant dark:text-dark-on-surface-variant">
+              <span className="material-symbols-outlined text-[24px] opacity-70" aria-hidden="true">
+                work_outline
+              </span>
+              <p className="font-body text-label-lg text-light-on-surface dark:text-dark-on-surface">
+                Opportunity Context
+              </p>
+              <p className="font-body text-body-sm">
+                Select a conversation to view its linked opportunity and confidential documents.
+              </p>
+            </div>
+          )}
         </aside>
       </main>
 
@@ -260,23 +336,29 @@ export const MessagesPage: React.FC<MessagesPageProps> = ({
               </button>
             </div>
             <div className="flex flex-col divide-y divide-light-outline-variant">
-              {opportunities.slice(0, 4).map((opp) => (
-                <button
-                  key={opp.id}
-                  type="button"
-                  onClick={() => {
-                    onCreateConversation(opp);
-                    setShowNewModal(false);
-                  }}
-                  className="py-3 text-left flex items-center justify-between hover:bg-light-surface-container-low px-2 rounded cursor-pointer"
-                >
-                  <div>
-                    <p className="font-body text-label-lg">{opp.ownerName}</p>
-                    <p className="font-body text-body-sm text-light-on-surface-variant">{opp.title} · {opp.location}</p>
-                  </div>
-                  <span className="material-symbols-outlined text-[18px] text-light-primary">arrow_forward</span>
-                </button>
-              ))}
+              {opportunities.length === 0 ? (
+                <p className="py-4 text-body-sm text-light-on-surface-variant">
+                  No published opportunities are available to start a conversation yet.
+                </p>
+              ) : (
+                opportunities.slice(0, 4).map((opp) => (
+                  <button
+                    key={opp.id}
+                    type="button"
+                    onClick={() => {
+                      onCreateConversation(opp);
+                      setShowNewModal(false);
+                    }}
+                    className="py-3 text-left flex items-center justify-between hover:bg-light-surface-container-low px-2 rounded cursor-pointer"
+                  >
+                    <div>
+                      <p className="font-body text-label-lg">{opp.ownerName}</p>
+                      <p className="font-body text-body-sm text-light-on-surface-variant">{opp.title} · {opp.location}</p>
+                    </div>
+                    <span className="material-symbols-outlined text-[18px] text-light-primary">arrow_forward</span>
+                  </button>
+                ))
+              )}
             </div>
           </div>
         </div>

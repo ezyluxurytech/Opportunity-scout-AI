@@ -105,6 +105,7 @@ export interface UserProfile {
   role: AccountRole;
   organization: string;
   location: string;
+  avatarUrl?: string;
   focusSectors: string[];
   preferredLocations: string[];
   ticketRange: string;

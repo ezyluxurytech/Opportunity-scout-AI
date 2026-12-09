@@ -518,6 +518,7 @@ export async function loadCurrentLiveAuthProfile(
       role: profileRow.role,
       organization: resolvedOrg,
       location: profileRow.location || 'Global',
+      avatarUrl: profileRow.avatar_url ?? undefined,
       focusSectors: investorProfile?.focus_sectors ?? ['Clean Energy', 'Agriculture'],
       preferredLocations: investorProfile?.preferred_locations ?? ['East Africa', 'West Africa'],
       ticketRange,
@@ -565,14 +566,81 @@ export async function signUpLiveUser(params: {
   }
 
   const client = await ensureBrowserClient();
+  const normalizedEmail = params.email.trim().toLowerCase();
+  const trimmedName = params.fullName.trim();
+
+  // Attempt server-side auto-confirmed registration first so new Investor/Owner accounts
+  // activate cleanly without getting stuck behind Supabase's restricted built-in SMTP mailer.
+  let shouldFallbackToClientSignUp = false;
+  try {
+    const res = await fetch('/api/auth/register', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        fullName: trimmedName,
+        email: normalizedEmail,
+        password: params.password,
+        accountType: params.accountType,
+        agreedToTerms: true,
+      }),
+    });
+
+    const body = (await res.json().catch(() => ({}))) as {
+      autoConfirmed?: boolean;
+      fallbackToClientSignup?: boolean;
+      error?: string;
+    };
+
+    if (res.status === 201 && body.autoConfirmed) {
+      const { error: signInError } = await client.auth.signInWithPassword({
+        email: normalizedEmail,
+        password: params.password,
+      });
+      if (signInError) {
+        throw toAuthActionError(
+          signInError,
+          'Your account was created, but automatic sign-in failed. Please sign in with your email and password.'
+        );
+      }
+
+      const authProfile = await loadCurrentLiveAuthProfile(client);
+      return {
+        needsEmailConfirmation: false,
+        possibleExistingAccount: false,
+        authProfile,
+      };
+    }
+
+    if (res.ok && body.fallbackToClientSignup) {
+      shouldFallbackToClientSignUp = true;
+    } else if (res.status === 409 || res.status === 400 || res.status === 429) {
+      throw new AuthActionError(
+        body.error || 'Unable to create your account. Please check your details and try again.',
+        {
+          isRateLimited: res.status === 429,
+        }
+      );
+    } else {
+      shouldFallbackToClientSignUp = true;
+    }
+  } catch (err: unknown) {
+    if (err instanceof AuthActionError) {
+      throw err;
+    }
+    shouldFallbackToClientSignUp = true;
+  }
+
+  if (!shouldFallbackToClientSignUp) {
+    throw new AuthActionError('Unable to create your account. Please try again.');
+  }
 
   const { data, error } = await client.auth.signUp({
-    email: params.email.trim().toLowerCase(),
+    email: normalizedEmail,
     password: params.password,
     options: {
       emailRedirectTo: `${window.location.origin}/auth/callback?type=signup`,
       data: {
-        full_name: params.fullName.trim(),
+        full_name: trimmedName,
         account_type: params.accountType,
       },
     },
@@ -1074,17 +1142,30 @@ export async function updateLiveOpportunityVerification(
   });
 }
 
+export const USER_AVATAR_MAX_BYTES = 2 * 1024 * 1024; // 2,097,152 bytes (matches 0003)
+
+export const USER_AVATAR_ALLOWED_MIME_TYPES = [
+  'image/jpeg',
+  'image/png',
+  'image/webp',
+] as const;
+
+const USER_AVATAR_ALLOWED_MIME_SET = new Set<string>(USER_AVATAR_ALLOWED_MIME_TYPES);
+
 export async function uploadUserAvatar(
   client: SupabaseClient<Database>,
   userId: string,
   file: File
 ): Promise<string> {
-  const allowedTypes = new Set(['image/jpeg', 'image/png', 'image/webp']);
-  if (!allowedTypes.has(file.type)) {
-    throw new Error('Avatar must be a JPEG, PNG, or WebP image.');
+  const normalizedMimeType = (file.type || '').trim().toLowerCase();
+  if (!normalizedMimeType || !USER_AVATAR_ALLOWED_MIME_SET.has(normalizedMimeType)) {
+    throw new Error('Profile picture must be a JPEG, PNG, or WebP image.');
   }
-  if (file.size > 2 * 1024 * 1024) {
-    throw new Error('Avatar file must be 2 MB or smaller.');
+  if (file.size <= 0) {
+    throw new Error('Selected image file cannot be empty.');
+  }
+  if (file.size > USER_AVATAR_MAX_BYTES) {
+    throw new Error('Profile picture must be 2 MB or smaller.');
   }
 
   const safeName = sanitizeStorageFileName(file.name);
@@ -1093,7 +1174,7 @@ export async function uploadUserAvatar(
   const { error: uploadError } = await client.storage
     .from(STORAGE_BUCKETS.userAvatars)
     .upload(storagePath, file, {
-      contentType: file.type,
+      contentType: normalizedMimeType,
       upsert: false,
     });
 
@@ -1110,6 +1191,11 @@ export async function uploadUserAvatar(
     .eq('id', userId);
 
   if (profileErr) {
+    try {
+      await client.storage.from(STORAGE_BUCKETS.userAvatars).remove([storagePath]);
+    } catch {
+      // Preserve the original database error if cleanup also fails
+    }
     throw new Error(profileErr.message);
   }
 

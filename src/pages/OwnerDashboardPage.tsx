@@ -7,6 +7,7 @@ import { DashboardSidebar, SidebarNavItem } from '../components/DashboardSidebar
 import { SafeImage } from '../components/SafeImage';
 import { isLiveSupabaseEnabled } from '../lib/supabase/client';
 import { OPPORTUNITY_DOCUMENT_ACCEPT_ATTRIBUTE } from '../services/supabaseData';
+import { ProfileSettingsPanel, ProfileUpdatePayload } from '../components/ProfileSettingsPanel';
 
 interface OwnerDashboardPageProps {
   user: UserProfile;
@@ -21,6 +22,8 @@ interface OwnerDashboardPageProps {
     files?: { coverFile?: File | null; documentFile?: File | null }
   ) => Promise<void> | void;
   onUpdateInterestStatus: (id: string, status: 'Accepted' | 'Declined') => void;
+  onUpdateProfile: (updates: ProfileUpdatePayload) => Promise<void>;
+  onUploadAvatar: (file: File) => Promise<string>;
   onSwitchRole: (role: AccountRole) => void;
   onLogout: () => void;
 }
@@ -35,6 +38,8 @@ export const OwnerDashboardPage: React.FC<OwnerDashboardPageProps> = ({
   onToggleDarkMode,
   onAddOpportunity,
   onUpdateInterestStatus,
+  onUpdateProfile,
+  onUploadAvatar,
   onSwitchRole,
   onLogout,
 }) => {
@@ -136,7 +141,7 @@ export const OwnerDashboardPage: React.FC<OwnerDashboardPageProps> = ({
       imageAlt: `${trimmedTitle} project cover`,
       ownerName: `${user.name} · ${user.organization}`,
       ownerLocation: user.location,
-      ownerAvatar: IMAGES.ownerPortrait,
+      ownerAvatar: user.avatarUrl || IMAGES.ownerPortrait,
       ownerBio: 'Opportunity Owner profile on OpportunityScout AI.',
       ownerPrivacyMode: 'protected',
       fundingTarget: formTarget.trim() || 'Undisclosed',
@@ -641,29 +646,15 @@ export const OwnerDashboardPage: React.FC<OwnerDashboardPageProps> = ({
       )}
 
       {(activeNav === 'profile' || activeNav === 'settings') && (
-        <section className="max-w-xl bg-light-surface-container-lowest dark:bg-dark-surface-container border border-light-outline-variant rounded-md p-8 flex flex-col gap-5">
-          <h1 className="font-headline text-headline-md">
-            {activeNav === 'profile' ? 'My Owner Profile' : 'Workspace Settings'}
-          </h1>
-          <div className="flex items-center gap-4">
-            <SafeImage src={IMAGES.ownerPortrait} alt={user.name} className="w-16 h-16 rounded-full object-cover border border-light-outline-variant" />
-            <div>
-              <p className="text-title-lg">{user.name}</p>
-              <p className="text-body-sm text-light-on-surface-variant">{user.organization} · {user.location}</p>
-              <p className="text-body-sm text-light-on-surface-variant">{user.email}</p>
-            </div>
-          </div>
-          <div className="pt-4 border-t border-light-outline-variant flex items-center justify-between">
-            <span className="text-body-md">Appearance Theme</span>
-            <button
-              type="button"
-              onClick={onToggleDarkMode}
-              className="px-4 py-2 rounded border border-light-outline-variant bg-light-surface-container-low text-label-lg cursor-pointer"
-            >
-              {darkMode ? 'Light Ivory Mode' : 'Dark Espresso Mode'}
-            </button>
-          </div>
-        </section>
+        <ProfileSettingsPanel
+          title={activeNav === 'profile' ? 'My Owner Profile' : 'Workspace Settings'}
+          user={user}
+          fallbackAvatar={IMAGES.ownerPortrait}
+          darkMode={darkMode}
+          onToggleDarkMode={onToggleDarkMode}
+          onUpdateProfile={onUpdateProfile}
+          onUploadAvatar={onUploadAvatar}
+        />
       )}
     </DashboardSidebar>
   );

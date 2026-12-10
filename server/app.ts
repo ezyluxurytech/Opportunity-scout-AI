@@ -260,6 +260,132 @@ export function createApiApp(): express.Express {
   );
 
   // --------------------------------------------------------------------------
+  // OPPORTUNITY SUBMISSION ENDPOINT (Immediate Published Visibility, Pending Admin Verification)
+  // --------------------------------------------------------------------------
+  const opportunityCreateRateLimiter = createRateLimiter({
+    windowMs: 15 * 60_000,
+    maxRequests: 15,
+    keyPrefix: 'opp-create',
+    errorMessage: (retryAfterSec) =>
+      `Too many opportunity submissions. Please wait ${retryAfterSec} seconds before submitting another listing.`,
+  });
+
+  const createOpportunitySchema = z.object({
+    title: z.string().trim().min(3, 'Opportunity title must be at least 3 characters.').max(180),
+    category: z.enum(['Business', 'Ideas', 'Talent']),
+    sector: z.string().trim().min(2, 'Sector must be at least 2 characters.').max(100),
+    location: z.string().trim().min(2, 'Location must be at least 2 characters.').max(140),
+    stage: z.string().trim().min(2, 'Stage is required.').max(80),
+    ownerPrivacyMode: z.enum(['protected', 'public']).default('protected'),
+    shortDescription: z
+      .string()
+      .trim()
+      .min(10, 'One-line summary must be at least 10 characters.')
+      .max(600),
+    fullDescription: z.string().trim().min(10, 'Detailed overview must be at least 10 characters.').max(10_000),
+    background: z.string().trim().max(5_000).optional(),
+    goalsAndRequirements: z.string().trim().max(5_000).optional(),
+    fundingTarget: z.string().trim().max(160).optional(),
+    coverImagePath: z.string().trim().max(500).nullable().optional(),
+    imageAlt: z.string().trim().max(240).optional(),
+    metrics: z
+      .array(
+        z.object({
+          label: z.string().trim().min(1).max(80),
+          value: z.string().trim().min(1).max(120),
+        })
+      )
+      .max(12)
+      .default([]),
+    milestones: z
+      .array(
+        z.object({
+          phase: z.string().trim().min(1).max(120),
+          status: z.enum(['Completed', 'In Progress', 'Upcoming']),
+          date: z.string().trim().min(1).max(60),
+        })
+      )
+      .max(12)
+      .default([]),
+  });
+
+  app.post(
+    '/api/opportunities',
+    requireAuth,
+    requireActiveAccount,
+    requireRole('owner', 'admin'),
+    opportunityCreateRateLimiter,
+    async (req: AuthenticatedRequest, res) => {
+      res.setHeader('Cache-Control', 'no-store');
+
+      const parsed = createOpportunitySchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        return res.status(400).json({
+          error: parsed.error.issues[0]?.message || 'Please check your opportunity details and try again.',
+        });
+      }
+
+      const adminClient = getSupabaseAdminClient();
+      if (!adminClient) {
+        return res.status(503).json({
+          error: 'Database submission service is not configured on the server.',
+        });
+      }
+
+      const input = parsed.data;
+      const nowIso = new Date().toISOString();
+
+      // Server enforces ownership & governance fields:
+      // - owner_id is always bound to the verified JWT caller
+      // - status is 'published' so investors can discover the listing immediately
+      // - verification_state remains 'pending' until an admin explicitly verifies it
+      const { data, error } = await adminClient
+        .from('opportunities')
+        .insert({
+          owner_id: req.authUser!.id,
+          title: input.title,
+          category: input.category,
+          sector: input.sector,
+          location: input.location,
+          stage: input.stage,
+          status: 'published',
+          verification_state: 'pending',
+          owner_privacy_mode: input.ownerPrivacyMode,
+          is_sample_data: false,
+          short_description: input.shortDescription,
+          full_description: input.fullDescription,
+          background: input.background ?? null,
+          goals_and_requirements: input.goalsAndRequirements ?? null,
+          funding_target_label: input.fundingTarget ?? null,
+          cover_image_path: input.coverImagePath ?? null,
+          cover_image_alt: input.imageAlt ?? input.title,
+          key_metrics: input.metrics,
+          milestones: input.milestones,
+          published_at: nowIso,
+          reviewed_by: null,
+          reviewed_at: null,
+        })
+        .select('id, created_at, published_at')
+        .single();
+
+      if (error || !data) {
+        return res.status(500).json({
+          error: error?.message || 'Unable to publish opportunity right now.',
+        });
+      }
+
+      return res.status(201).json({
+        id: data.id,
+        ownerId: req.authUser!.id,
+        status: 'published',
+        verificationState: 'pending',
+        createdAt: data.created_at,
+        publishedAt: data.published_at,
+      });
+    }
+  );
+
+  // --------------------------------------------------------------------------
   // PAYSTACK PAYMENT ENDPOINTS (Test Mode Enforced; Server-Side Verification)
   // --------------------------------------------------------------------------
   app.get('/api/payments/status', (_req, res) => {

@@ -1026,6 +1026,65 @@ export async function createLiveOpportunity(
   ownerId: string,
   opp: Opportunity
 ): Promise<Opportunity> {
+  // Primary path: authenticated server-side submission publishes immediately so investors
+  // can discover the listing right away, while verification_state stays 'pending' for Admin review.
+  try {
+    const authHeaders = await getBearerAuthHeaders();
+    if (authHeaders.Authorization) {
+      const response = await fetch('/api/opportunities', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...authHeaders,
+        },
+        body: JSON.stringify({
+          title: opp.title,
+          category: opp.category,
+          sector: opp.sector,
+          location: opp.location,
+          stage: opp.stage,
+          ownerPrivacyMode: opp.ownerPrivacyMode,
+          shortDescription: opp.shortDescription,
+          fullDescription: opp.fullDescription,
+          background: opp.background,
+          goalsAndRequirements: opp.goalsAndRequirements,
+          fundingTarget: opp.fundingTarget,
+          coverImagePath: opp.coverImagePath ?? null,
+          imageAlt: opp.imageAlt,
+          metrics: opp.metrics,
+          milestones: opp.milestones,
+        }),
+      });
+
+      if (response.ok) {
+        const created = (await response.json()) as {
+          id: string;
+          ownerId: string;
+          createdAt: string;
+        };
+        return {
+          ...opp,
+          id: created.id,
+          ownerId: created.ownerId || ownerId,
+          isSampleData: false,
+          verification: 'Pending Review',
+          documents: [],
+          createdAt: formatShortDate(created.createdAt),
+        };
+      }
+
+      if (response.status >= 400 && response.status < 500) {
+        const errPayload = (await response.json().catch(() => ({}))) as { error?: string };
+        throw new Error(errPayload.error || 'Unable to submit opportunity.');
+      }
+    }
+  } catch (err) {
+    // Re-throw explicit validation/auth errors; fall back only on network/5xx unavailability
+    if (err instanceof Error && !err.message.toLowerCase().includes('failed to fetch')) {
+      throw err;
+    }
+  }
+
   const { data, error } = await client
     .from('opportunities')
     .insert({

@@ -34,7 +34,7 @@ export interface PaystackCatalogItem {
   purpose: DbPaymentPurpose;
   planCode?: Exclude<DbSubscriptionPlan, 'free'>;
   amountMinor: number;
-  currency: 'USD';
+  currency: 'NGN';
   billingInterval: 'monthly' | 'one_time';
 }
 
@@ -44,8 +44,8 @@ export const PAYSTACK_CATALOG: Readonly<Record<PaystackCatalogItemId, PaystackCa
     label: 'Investor Premium Subscription',
     purpose: 'subscription',
     planCode: 'investor_premium',
-    amountMinor: 4900, // $49.00/month
-    currency: 'USD',
+    amountMinor: 2_500_000, // ₦25,000.00/month (in kobo)
+    currency: 'NGN',
     billingInterval: 'monthly',
   },
   investor_enterprise: {
@@ -53,16 +53,16 @@ export const PAYSTACK_CATALOG: Readonly<Record<PaystackCatalogItemId, PaystackCa
     label: 'Investor Enterprise Subscription',
     purpose: 'subscription',
     planCode: 'investor_enterprise',
-    amountMinor: 19900, // $199.00/month institutional tier
-    currency: 'USD',
+    amountMinor: 10_000_000, // ₦100,000.00/month institutional tier (in kobo)
+    currency: 'NGN',
     billingInterval: 'monthly',
   },
   premium_report: {
     id: 'premium_report',
     label: 'Premium Opportunity Due-Diligence Report',
     purpose: 'premium_report',
-    amountMinor: 2900, // $29.00 one-time report unlock
-    currency: 'USD',
+    amountMinor: 1_500_000, // ₦15,000.00 one-time report unlock (in kobo)
+    currency: 'NGN',
     billingInterval: 'one_time',
   },
 } as const;

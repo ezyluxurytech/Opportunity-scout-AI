@@ -561,7 +561,7 @@ export default function App() {
   };
 
   const handleSelectPlan = (plan: UserProfile['plan']) => {
-    // Live subscription tiers are updated only via server-side payment webhook verification
+    // Live subscription tiers are updated only via server-side Paystack verification
     if (isLiveSupabaseEnabled()) {
       return;
     }
@@ -571,6 +571,16 @@ export default function App() {
       [roleKey]: { ...prev[roleKey], plan },
     }));
   };
+
+  const handlePlanVerified = (plan: UserProfile['plan']) => {
+    const roleKey = currentRole ?? 'investor';
+    setUserProfiles((prev) => ({
+      ...prev,
+      [roleKey]: { ...prev[roleKey], plan },
+    }));
+  };
+
+  const isAuthenticated = Boolean(currentUserId || (!isLiveSupabaseEnabled() && currentRole));
 
   return (
     <>
@@ -605,6 +615,7 @@ export default function App() {
             <OpportunityDetailsPage
               opportunities={opportunities}
               savedIds={savedIds}
+              isAuthenticated={isAuthenticated}
               onToggleSave={handleToggleSave}
               onExpressInterest={handleExpressInterest}
             />
@@ -635,7 +646,11 @@ export default function App() {
             <PublicLayout currentRole={currentRole}>
               <PricingPage
                 currentPlan={activeUser.plan}
+                currentRole={currentRole}
+                isAuthenticated={isAuthenticated}
+                authHydrating={authHydrating}
                 onSelectPlan={handleSelectPlan}
+                onPlanVerified={handlePlanVerified}
               />
             </PublicLayout>
           }

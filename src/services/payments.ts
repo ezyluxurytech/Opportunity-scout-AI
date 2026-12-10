@@ -19,6 +19,16 @@ import type {
 export type PaymentProvider = 'paystack';
 export type PaystackCatalogItemId = 'investor_premium' | 'investor_enterprise' | 'premium_report';
 
+export interface PaystackCatalogItem {
+  id: PaystackCatalogItemId;
+  label: string;
+  purpose: DbPaymentPurpose;
+  planCode?: Exclude<DbSubscriptionPlan, 'free'>;
+  amountMinor: number;
+  currency: string;
+  billingInterval: 'monthly' | 'one_time';
+}
+
 export interface PaystackGatewayStatus {
   provider: 'paystack';
   mode: 'test' | 'live';
@@ -51,6 +61,72 @@ export interface SubscriptionSummary {
   cancelAtPeriodEnd: boolean;
 }
 
+export function formatPaystackAmount(amountMinor: number, currency = 'NGN'): string {
+  const major = amountMinor / 100;
+  const code = (currency || 'NGN').toUpperCase();
+  if (code === 'NGN') {
+    return `₦${major.toLocaleString('en-NG', { maximumFractionDigits: 0 })}`;
+  }
+  if (code === 'USD') {
+    return `$${major.toLocaleString('en-US', { maximumFractionDigits: 2 })}`;
+  }
+  return `${code} ${major.toLocaleString('en-US', { maximumFractionDigits: 2 })}`;
+}
+
+export function isSafePaystackAuthorizationUrl(url: string): boolean {
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase();
+    return host === 'checkout.paystack.com' || host.endsWith('.paystack.com') || host === 'paystack.com';
+  } catch {
+    return false;
+  }
+}
+
+export async function fetchPaystackCatalog(): Promise<{
+  provider: 'paystack';
+  mode: 'test' | 'live';
+  items: PaystackCatalogItem[];
+}> {
+  const res = await fetch('/api/payments/catalog', { cache: 'no-store' });
+  if (!res.ok) {
+    return {
+      provider: 'paystack',
+      mode: 'test',
+      items: [
+        {
+          id: 'investor_premium',
+          label: 'Investor Premium Subscription',
+          purpose: 'subscription',
+          planCode: 'investor_premium',
+          amountMinor: 2_500_000,
+          currency: 'NGN',
+          billingInterval: 'monthly',
+        },
+        {
+          id: 'investor_enterprise',
+          label: 'Investor Enterprise Subscription',
+          purpose: 'subscription',
+          planCode: 'investor_enterprise',
+          amountMinor: 10_000_000,
+          currency: 'NGN',
+          billingInterval: 'monthly',
+        },
+        {
+          id: 'premium_report',
+          label: 'Premium Opportunity Due-Diligence Report',
+          purpose: 'premium_report',
+          amountMinor: 1_500_000,
+          currency: 'NGN',
+          billingInterval: 'one_time',
+        },
+      ],
+    };
+  }
+  return res.json();
+}
+
 export async function fetchPaystackGatewayStatus(): Promise<PaystackGatewayStatus> {
   const res = await fetch('/api/payments/status', { cache: 'no-store' });
   if (!res.ok) {
@@ -68,6 +144,7 @@ export async function fetchPaystackGatewayStatus(): Promise<PaystackGatewayStatu
 
 export async function fetchCurrentSubscription(): Promise<SubscriptionSummary | null> {
   const headers = await getBearerAuthHeaders();
+  if (!headers.Authorization) return null;
   const res = await fetch('/api/payments/subscription', { headers, cache: 'no-store' });
   if (!res.ok) return null;
   const data = (await res.json()) as { subscription: SubscriptionSummary | null };
@@ -76,6 +153,7 @@ export async function fetchCurrentSubscription(): Promise<SubscriptionSummary | 
 
 export async function fetchBillingHistory(): Promise<BillingHistoryRecord[]> {
   const headers = await getBearerAuthHeaders();
+  if (!headers.Authorization) return [];
   const res = await fetch('/api/payments/history', { headers, cache: 'no-store' });
   if (!res.ok) return [];
   const data = (await res.json()) as { records: BillingHistoryRecord[] };
@@ -94,6 +172,9 @@ export async function initializePaystackCheckout(params: {
   mode: 'test' | 'live';
 }> {
   const headers = await getBearerAuthHeaders();
+  if (!headers.Authorization) {
+    throw new Error('Please sign in to your account before starting a Paystack payment.');
+  }
   const res = await fetch('/api/payments/paystack/initialize', {
     method: 'POST',
     headers: {
@@ -106,6 +187,9 @@ export async function initializePaystackCheckout(params: {
   if (!res.ok) {
     throw new Error(data.error || 'Unable to initialize Paystack checkout.');
   }
+  if (!isSafePaystackAuthorizationUrl(data.authorizationUrl)) {
+    throw new Error('Received an unexpected Paystack checkout redirect URL.');
+  }
   return data;
 }
 
@@ -117,6 +201,9 @@ export async function verifyPaystackPayment(reference: string): Promise<{
   activated: boolean;
 }> {
   const headers = await getBearerAuthHeaders();
+  if (!headers.Authorization) {
+    throw new Error('Please sign in to verify your Paystack payment.');
+  }
   const res = await fetch('/api/payments/paystack/verify', {
     method: 'POST',
     headers: {

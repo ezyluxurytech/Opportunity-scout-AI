@@ -808,10 +808,16 @@ describe('Paystack Sole Payment Gateway (server/paystack.ts)', () => {
     expect(verifyPaystackWebhookSignature(rawBody, undefined, secret)).toBe(false);
   });
 
-  it('activates subscriptions ONLY after verified successful Test Mode payment with matching user, amount, and currency', () => {
+  it('activates subscriptions ONLY after verified successful Test Mode NGN payment with matching user, amount, and currency', async () => {
     expect(isValidPaystackReference('OSA_SUB_1733550000_a1b2c3d4')).toBe(true);
     expect(isValidPaystackReference('../evil/ref')).toBe(false);
     expect(isValidPaystackReference('short')).toBe(false);
+
+    // All server-side Paystack catalog items are priced in NGN (kobo)
+    for (const catalogItem of Object.values(PAYSTACK_CATALOG)) {
+      expect(catalogItem.currency).toBe('NGN');
+      expect(catalogItem.amountMinor).toBeGreaterThan(0);
+    }
 
     const item = PAYSTACK_CATALOG.investor_premium;
     const baseTx = {
@@ -819,7 +825,7 @@ describe('Paystack Sole Payment Gateway (server/paystack.ts)', () => {
       status: 'success',
       domain: 'test',
       amount: item.amountMinor,
-      currency: 'USD',
+      currency: 'NGN',
       metadata: {
         user_id: VALID_UUID_1,
         item_id: item.id,
@@ -878,15 +884,30 @@ describe('Paystack Sole Payment Gateway (server/paystack.ts)', () => {
       }).ok
     ).toBe(false);
 
-    // Currency mismatch rejected
+    // Currency mismatch rejected (USD rejected when catalog requires NGN)
     expect(
       validatePaystackTransactionForActivation({
-        transaction: { ...baseTx, currency: 'NGN' },
+        transaction: { ...baseTx, currency: 'USD' },
         expectedUserId: VALID_UUID_1,
         expectedItem: item,
         expectedMode: 'test',
       }).ok
     ).toBe(false);
+
+    // Browser redirect guard only permits official HTTPS Paystack checkout URLs
+    const { isSafePaystackAuthorizationUrl } = await import('../src/services/payments');
+    expect(isSafePaystackAuthorizationUrl('https://checkout.paystack.com/abc123')).toBe(true);
+    expect(isSafePaystackAuthorizationUrl('http://checkout.paystack.com/abc123')).toBe(false);
+    expect(isSafePaystackAuthorizationUrl('javascript:alert(1)')).toBe(false);
+    expect(isSafePaystackAuthorizationUrl('https://evil.example.com/paystack')).toBe(false);
+
+    // Server-side opportunity publishing route enforces auth, active status, owner/admin role, and server-bound governance
+    const serverAppCode = readProjectFile('server/app.ts');
+    expect(serverAppCode).toMatch(
+      /app\.post\(\s*'\/api\/opportunities',\s*requireAuth,\s*requireActiveAccount,\s*requireRole\('owner',\s*'admin'\),\s*opportunityCreateRateLimiter/s
+    );
+    expect(serverAppCode).toContain("status: 'published'");
+    expect(serverAppCode).toContain("verification_state: 'pending'");
   });
 });
 

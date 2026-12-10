@@ -12,6 +12,8 @@ interface DiscoverPageProps {
   onToggleSave: (id: string) => void;
 }
 
+type DiscoverTab = 'All' | OpportunityCategory;
+
 export const DiscoverPage: React.FC<DiscoverPageProps> = ({
   opportunities,
   savedIds,
@@ -19,19 +21,23 @@ export const DiscoverPage: React.FC<DiscoverPageProps> = ({
 }) => {
   const [searchParams, setSearchParams] = useSearchParams();
   const initialCatParam = searchParams.get('category');
-  const validInitialTab: OpportunityCategory =
-    initialCatParam === 'Ideas' || initialCatParam === 'Talent' ? initialCatParam : 'Business';
+  const validInitialTab: DiscoverTab =
+    initialCatParam === 'Business' || initialCatParam === 'Ideas' || initialCatParam === 'Talent'
+      ? initialCatParam
+      : 'All';
 
   const [searchQuery, setSearchQuery] = useState('');
   const [categoryFilter, setCategoryFilter] = useState<'All Categories' | OpportunityCategory>('All Categories');
   const [sectorFilter, setSectorFilter] = useState('All Sectors');
   const [locationFilter, setLocationFilter] = useState('All Locations');
-  const [activeTab, setActiveTab] = useState<OpportunityCategory>(validInitialTab);
+  const [activeTab, setActiveTab] = useState<DiscoverTab>(validInitialTab);
 
   useEffect(() => {
     const param = searchParams.get('category');
     if (param === 'Business' || param === 'Ideas' || param === 'Talent') {
       setActiveTab(param);
+    } else {
+      setActiveTab('All');
     }
   }, [searchParams]);
 
@@ -49,7 +55,7 @@ export const DiscoverPage: React.FC<DiscoverPageProps> = ({
     const query = searchQuery.trim().toLowerCase();
     return opportunities.filter((opp) => {
       const effectiveCategory = categoryFilter !== 'All Categories' ? categoryFilter : activeTab;
-      if (opp.category !== effectiveCategory) return false;
+      if (effectiveCategory !== 'All' && opp.category !== effectiveCategory) return false;
       if (sectorFilter !== 'All Sectors' && opp.sector !== sectorFilter) return false;
       if (locationFilter !== 'All Locations' && opp.location !== locationFilter) return false;
       if (
@@ -68,6 +74,8 @@ export const DiscoverPage: React.FC<DiscoverPageProps> = ({
   const handleCategoryDropdown = (value: string) => {
     if (value === 'All Categories') {
       setCategoryFilter('All Categories');
+      setActiveTab('All');
+      setSearchParams({});
     } else {
       const cat = value as OpportunityCategory;
       setCategoryFilter(cat);
@@ -76,10 +84,14 @@ export const DiscoverPage: React.FC<DiscoverPageProps> = ({
     }
   };
 
-  const handleTabClick = (tab: OpportunityCategory) => {
+  const handleTabClick = (tab: DiscoverTab) => {
     setActiveTab(tab);
     setCategoryFilter('All Categories');
-    setSearchParams({ category: tab });
+    if (tab === 'All') {
+      setSearchParams({});
+    } else {
+      setSearchParams({ category: tab });
+    }
   };
 
   const handleResetFilters = () => {
@@ -198,8 +210,11 @@ export const DiscoverPage: React.FC<DiscoverPageProps> = ({
         aria-label="Opportunity categories"
         className="flex items-center gap-8 border-b border-light-outline-variant dark:border-dark-outline-variant overflow-x-auto"
       >
-        {(['Business', 'Ideas', 'Talent'] as OpportunityCategory[]).map((tab) => {
-          const count = opportunities.filter((o) => o.category === tab).length;
+        {(['All', 'Business', 'Ideas', 'Talent'] as DiscoverTab[]).map((tab) => {
+          const count =
+            tab === 'All'
+              ? opportunities.length
+              : opportunities.filter((o) => o.category === tab).length;
           const isActive = activeTab === tab;
           return (
             <button
@@ -214,7 +229,7 @@ export const DiscoverPage: React.FC<DiscoverPageProps> = ({
                   : 'border-transparent text-light-on-surface-variant dark:text-dark-on-surface-variant hover:text-charcoal dark:hover:text-dark-on-surface'
               }`}
             >
-              <span>{tab}</span>
+              <span>{tab === 'All' ? 'All Opportunities' : tab}</span>
               <span className="font-mono text-body-sm text-light-outline tabular-nums">{count}</span>
             </button>
           );

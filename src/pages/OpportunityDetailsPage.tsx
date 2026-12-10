@@ -5,10 +5,12 @@ import {
   Bookmark,
   BookmarkCheck,
   CheckCircle2,
+  CreditCard,
   Download,
   FileText,
   HelpCircle,
   Info,
+  Loader2,
   Lock,
   MapPin,
   X,
@@ -22,10 +24,12 @@ import { Textarea } from '../components/ui/input';
 import { SafeImage } from '../components/SafeImage';
 import { isLiveSupabaseEnabled } from '../lib/supabase/client';
 import { getAuthorizedDocumentDownloadUrl, isUuid } from '../services/supabaseData';
+import { initializePaystackCheckout } from '../services/payments';
 
 interface OpportunityDetailsPageProps {
   opportunities: Opportunity[];
   savedIds: string[];
+  isAuthenticated?: boolean;
   onToggleSave: (id: string) => void;
   onExpressInterest: (oppId: string, ticketSize: string, message: string) => void;
 }
@@ -33,6 +37,7 @@ interface OpportunityDetailsPageProps {
 export const OpportunityDetailsPage: React.FC<OpportunityDetailsPageProps> = ({
   opportunities,
   savedIds,
+  isAuthenticated = false,
   onToggleSave,
   onExpressInterest,
 }) => {
@@ -47,11 +52,45 @@ export const OpportunityDetailsPage: React.FC<OpportunityDetailsPageProps> = ({
   const [previewDoc, setPreviewDoc] = useState<OpportunityDocument | null>(null);
   const [docDownloadLoading, setDocDownloadLoading] = useState(false);
   const [docDownloadError, setDocDownloadError] = useState<string | null>(null);
+  const [reportPayLoading, setReportPayLoading] = useState(false);
+  const [reportPayError, setReportPayError] = useState<string | null>(null);
   const [ticketSize, setTicketSize] = useState('$100,000 – $250,000');
   const [interestMessage, setInterestMessage] = useState('');
   const [formError, setFormError] = useState<string | null>(null);
   const [interestSubmitted, setInterestSubmitted] = useState(false);
   const liveSupabase = isLiveSupabaseEnabled();
+
+  const handleUnlockPremiumReport = async () => {
+    if (!opportunity || reportPayLoading) return;
+    setReportPayError(null);
+
+    if (!liveSupabase) {
+      navigate(ROUTES.pricing);
+      return;
+    }
+    if (!isAuthenticated) {
+      navigate(`${ROUTES.login}?redirect=${encodeURIComponent(ROUTES.opportunityDetails(opportunity.id))}`);
+      return;
+    }
+    if (!isUuid(opportunity.id)) {
+      setReportPayError('Premium due-diligence reports are available for live published opportunities.');
+      return;
+    }
+
+    setReportPayLoading(true);
+    try {
+      const checkout = await initializePaystackCheckout({
+        itemId: 'premium_report',
+        opportunityId: opportunity.id,
+      });
+      window.location.assign(checkout.authorizationUrl);
+    } catch (err: unknown) {
+      setReportPayError(
+        err instanceof Error ? err.message : 'Unable to start Paystack checkout for this report.'
+      );
+      setReportPayLoading(false);
+    }
+  };
 
   const handleAuthorizedDocumentDownload = async (doc: OpportunityDocument) => {
     if (!isUuid(doc.id) || docDownloadLoading) return;
@@ -447,6 +486,47 @@ export const OpportunityDetailsPage: React.FC<OpportunityDetailsPageProps> = ({
                 </div>
               </dl>
             </section>
+
+            {/* Premium Due-Diligence Report (Paystack NGN) */}
+            {!opportunity.isSampleData && (
+              <section className="bg-light-surface-container-lowest dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant rounded-md p-6 flex flex-col gap-3">
+                <div className="flex items-center justify-between gap-2">
+                  <h2 className="font-body text-title-md text-charcoal dark:text-dark-on-surface">
+                    Premium Due-Diligence Report
+                  </h2>
+                  <span className="font-mono text-title-md text-light-primary dark:text-dark-primary tabular-nums">
+                    ₦15,000
+                  </span>
+                </div>
+                <p className="font-body text-body-sm text-light-on-surface-variant">
+                  One-time Paystack NGN checkout for an expanded due-diligence packet and structured risk assessment for this listing.
+                </p>
+                {reportPayError && (
+                  <p role="alert" className="text-body-sm text-light-error">
+                    {reportPayError}
+                  </p>
+                )}
+                <Button
+                  type="button"
+                  variant="primary"
+                  className="w-full"
+                  disabled={reportPayLoading}
+                  onClick={() => void handleUnlockPremiumReport()}
+                >
+                  {reportPayLoading ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      <span>Redirecting to Paystack...</span>
+                    </>
+                  ) : (
+                    <>
+                      <CreditCard className="w-4 h-4" />
+                      <span>Pay with Paystack (NGN)</span>
+                    </>
+                  )}
+                </Button>
+              </section>
+            )}
           </aside>
         </div>
       </main>

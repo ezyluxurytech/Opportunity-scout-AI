@@ -9,7 +9,7 @@ interface BrandLogoProps {
 }
 
 /**
- * OpportunityScout AI Brand Mark & Wordmark
+ * OpportunityScout Brand Mark & Wordmark
  * Uses the cropped compass-growth-handshake emblem (without embedded text)
  * with dedicated light-surface and dark-surface contrast variants so every
  * detail complements Cream (#F7F4EE), White (#FFFFFF), and Charcoal (#252525) surfaces.
@@ -45,7 +45,7 @@ export const BrandLogo: React.FC<BrandLogoProps> = ({
         {isDarkSurface ? (
           <img
             src="/assets/logo-mark-dark.png"
-            alt={showWordmark ? '' : 'OpportunityScout AI'}
+            alt={showWordmark ? '' : 'OpportunityScout'}
             className="w-full h-full object-contain drop-shadow-[0_1px_2px_rgba(0,0,0,0.35)]"
             draggable={false}
           />
@@ -53,13 +53,13 @@ export const BrandLogo: React.FC<BrandLogoProps> = ({
           <>
             <img
               src="/assets/logo-mark.png"
-              alt={showWordmark ? '' : 'OpportunityScout AI'}
+              alt={showWordmark ? '' : 'OpportunityScout'}
               className="w-full h-full object-contain block dark:hidden drop-shadow-[0_1px_1px_rgba(37,37,37,0.08)]"
               draggable={false}
             />
             <img
               src="/assets/logo-mark-dark.png"
-              alt={showWordmark ? '' : 'OpportunityScout AI'}
+              alt={showWordmark ? '' : 'OpportunityScout'}
               className="w-full h-full object-contain hidden dark:block drop-shadow-[0_1px_2px_rgba(0,0,0,0.35)]"
               draggable={false}
             />
@@ -74,7 +74,7 @@ export const BrandLogo: React.FC<BrandLogoProps> = ({
             isDarkSurface ? 'text-cream' : 'text-charcoal dark:text-dark-on-surface'
           )}
         >
-          OpportunityScout{' '}
+          Opportunity
           <span
             className={
               isDarkSurface
@@ -82,7 +82,7 @@ export const BrandLogo: React.FC<BrandLogoProps> = ({
                 : 'text-light-primary dark:text-dark-primary'
             }
           >
-            AI
+            Scout
           </span>
         </span>
       )}

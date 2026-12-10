@@ -41,7 +41,7 @@ export const AIAnalysisWorkspacePage: React.FC<AIAnalysisWorkspacePageProps> = (
           <div className="flex flex-col gap-2">
             <h1 className="font-headline text-headline-sm">No Opportunity Selected</h1>
             <p className="font-body text-body-md text-light-on-surface-variant dark:text-dark-on-surface-variant">
-              Submit or browse an opportunity first to run AI due-diligence analysis.
+              Submit or browse an opportunity first to review its due-diligence evaluation.
             </p>
           </div>
           <div className="flex flex-wrap items-center justify-center gap-3">
@@ -133,7 +133,7 @@ export const AIAnalysisWorkspacePage: React.FC<AIAnalysisWorkspacePageProps> = (
           </div>
         </header>
 
-        {/* Dark Espresso AI Hero Banner with Geometric Circuit SVG */}
+        {/* Dark Espresso Evaluation Hero Banner */}
         <div className="relative h-44 bg-sidebar overflow-hidden flex items-center px-8">
           <svg
             aria-hidden="true"
@@ -154,10 +154,10 @@ export const AIAnalysisWorkspacePage: React.FC<AIAnalysisWorkspacePageProps> = (
           </svg>
           <div className="relative z-10 flex flex-col gap-1">
             <span className="font-body text-label-md text-light-on-primary-container tracking-wide">
-              Intelligent Evaluation · {opportunity.title}
+              Structured Due Diligence · {opportunity.title}
             </span>
             <h1 className="font-headline text-headline-lg text-on-sidebar">
-              AI Opportunity Analysis
+              Opportunity Evaluation
             </h1>
           </div>
         </div>

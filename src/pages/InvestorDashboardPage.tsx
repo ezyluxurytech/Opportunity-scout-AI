@@ -125,7 +125,7 @@ export const InvestorDashboardPage: React.FC<InvestorDashboardPageProps> = ({
   const navItems: SidebarNavItem[] = [
     { id: 'overview', label: 'Overview', icon: 'dashboard' },
     { id: 'discover', label: 'Discover Opportunities', icon: 'travel_explore' },
-    { id: 'ai-recommendations', label: 'AI Recommendations', icon: 'auto_awesome' },
+    { id: 'ai-recommendations', label: 'Matched Opportunities', icon: 'recommend' },
     { id: 'saved', label: 'Saved Opportunities', icon: 'bookmark', badge: savedIds.length },
     { id: 'requests', label: 'My Interest Requests', icon: 'outgoing_mail', badge: interestRequests.length },
     { id: 'connections', label: 'Connections', icon: 'handshake' },
@@ -304,7 +304,7 @@ export const InvestorDashboardPage: React.FC<InvestorDashboardPageProps> = ({
                 onClick={handleRefreshAIMatch}
                 className="text-label-md text-light-primary dark:text-dark-primary font-semibold hover:underline cursor-pointer disabled:opacity-60"
               >
-                {isMatching ? 'Updating Match...' : 'Refresh AI Match'}
+                {isMatching ? 'Updating Matches...' : 'Refresh Match Summary'}
               </button>
             </div>
             {aiError && (
@@ -320,7 +320,7 @@ export const InvestorDashboardPage: React.FC<InvestorDashboardPageProps> = ({
         <section className="flex flex-col gap-6">
           <div className="flex flex-wrap items-center justify-between gap-4">
             <div>
-              <h1 className="font-headline text-headline-lg">AI Recommendations</h1>
+              <h1 className="font-headline text-headline-lg">Matched Opportunities</h1>
               <p className="text-body-md text-light-on-surface-variant">{matchRationale}</p>
             </div>
             <button
@@ -329,7 +329,7 @@ export const InvestorDashboardPage: React.FC<InvestorDashboardPageProps> = ({
               disabled={isMatching}
               className="px-4 py-2 rounded bg-light-primary text-light-on-primary text-label-lg cursor-pointer"
             >
-              {isMatching ? 'Analyzing...' : 'Recalculate with AI'}
+              {isMatching ? 'Updating...' : 'Refresh Recommendations'}
             </button>
           </div>
           <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
@@ -562,8 +562,8 @@ export const InvestorDashboardPage: React.FC<InvestorDashboardPageProps> = ({
                     </p>
                     <p className="font-body text-body-sm text-light-on-surface-variant">
                       {isPremium
-                        ? 'Priority access to newly submitted deals, deeper AI diligence briefs, and sector alerts.'
-                        : 'Institutional scouting support, priority verification reviews, and team-level deal tracking.'}
+                        ? 'Priority access to newly submitted deals, deeper due-diligence briefs, and sector alerts.'
+                        : 'Institutional deal sourcing, priority verification reviews, and team-level deal tracking.'}
                     </p>
                   </div>
                   <button

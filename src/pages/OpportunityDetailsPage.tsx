@@ -46,7 +46,7 @@ export const OpportunityDetailsPage: React.FC<OpportunityDetailsPageProps> = ({
 
   const opportunity = opportunities.find((o) => o.id === id);
 
-  const [activeTab, setActiveTab] = useState<'Overview' | 'Documents' | 'AI Analysis'>('Overview');
+  const [activeTab, setActiveTab] = useState<'Overview' | 'Documents' | 'Evaluation'>('Overview');
   const [showInterestModal, setShowInterestModal] = useState(false);
   const [showProfileModal, setShowProfileModal] = useState(false);
   const [previewDoc, setPreviewDoc] = useState<OpportunityDocument | null>(null);
@@ -194,7 +194,7 @@ export const OpportunityDetailsPage: React.FC<OpportunityDetailsPageProps> = ({
           >
             <Info className="w-4 h-4 text-light-primary shrink-0 mt-0.5" aria-hidden="true" />
             <p className="font-body text-body-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">
-              Sample listing preview. Details below illustrate the OpportunityScout AI evaluation format and are not a live investment solicitation.
+              Sample listing preview. Details below illustrate the OpportunityScout evaluation format and are not a live investment solicitation.
             </p>
           </div>
         )}
@@ -244,7 +244,7 @@ export const OpportunityDetailsPage: React.FC<OpportunityDetailsPageProps> = ({
               aria-label="Opportunity details sections"
               className="flex items-center gap-8 border-b border-light-outline-variant dark:border-dark-outline-variant overflow-x-auto"
             >
-              {(['Overview', 'Documents', 'AI Analysis'] as const).map((tab) => {
+              {(['Overview', 'Documents', 'Evaluation'] as const).map((tab) => {
                 const isActive = activeTab === tab;
                 return (
                   <button
@@ -361,12 +361,12 @@ export const OpportunityDetailsPage: React.FC<OpportunityDetailsPageProps> = ({
               </section>
             )}
 
-            {activeTab === 'AI Analysis' && (
+            {activeTab === 'Evaluation' && (
               <section className="flex flex-col gap-5">
                 <div className="flex flex-wrap items-center justify-between gap-4">
                   <div>
                     <h2 className="font-headline text-headline-sm text-charcoal dark:text-dark-on-surface">
-                      AI Analysis Preview
+                      Opportunity Evaluation Preview
                     </h2>
                     <p className="font-mono text-body-sm text-light-on-surface-variant tabular-nums">
                       Status: {opportunity.aiAnalysis.analysisDate}
@@ -374,7 +374,7 @@ export const OpportunityDetailsPage: React.FC<OpportunityDetailsPageProps> = ({
                   </div>
                   <Link to={`${ROUTES.aiAnalysis}?id=${opportunity.id}`}>
                     <Button type="button" variant="primary" size="sm">
-                      Open Full AI Workspace
+                      Open Full Evaluation Workspace
                     </Button>
                   </Link>
                 </div>

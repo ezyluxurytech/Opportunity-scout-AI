@@ -21,8 +21,8 @@ export const SharedScreensPage: React.FC<SharedScreensPageProps> = ({
 
   const faqs = [
     {
-      q: 'How are opportunities reviewed on OpportunityScout AI?',
-      a: 'Submitted ventures, ideas, and talent profiles are structured with consistent summaries and optional AI-assisted review prompts to highlight key questions and missing information.',
+      q: 'How are opportunities reviewed on OpportunityScout?',
+      a: 'Submitted ventures, ideas, and talent profiles are structured with consistent summaries and due-diligence review prompts to highlight key questions and missing information.',
     },
     {
       q: 'How do investors request access to confidential documents?',
@@ -201,7 +201,7 @@ export const SharedScreensPage: React.FC<SharedScreensPageProps> = ({
           <section className="max-w-2xl w-full bg-light-surface-container-lowest dark:bg-dark-surface-container border border-light-outline-variant rounded-lg p-8 flex flex-col gap-4">
             <h1 className="font-headline text-headline-md">Privacy Policy</h1>
             <p className="text-body-md text-light-on-surface-variant leading-relaxed">
-              OpportunityScout AI protects founder intellectual property, financial statements, and investor mandate details under strict confidentiality controls. Confidential documents in deal data rooms are shared only after an Opportunity Owner explicitly approves an investor interest request.
+              OpportunityScout protects founder intellectual property, financial statements, and investor mandate details under strict confidentiality controls. Confidential documents in deal data rooms are shared only after an Opportunity Owner explicitly approves an investor interest request.
             </p>
           </section>
         )}
@@ -210,7 +210,7 @@ export const SharedScreensPage: React.FC<SharedScreensPageProps> = ({
           <section className="max-w-2xl w-full bg-light-surface-container-lowest dark:bg-dark-surface-container border border-light-outline-variant rounded-lg p-8 flex flex-col gap-4">
             <h1 className="font-headline text-headline-md">Terms &amp; Conditions</h1>
             <p className="text-body-md text-light-on-surface-variant leading-relaxed">
-              OpportunityScout AI provides market discovery and AI-assisted due diligence summaries for informational purposes. All investment commitments and legal agreements are executed directly between verified counterparties and their legal counsel.
+              OpportunityScout provides market discovery and structured due-diligence summaries for informational purposes. All investment commitments and legal agreements are executed directly between verified counterparties and their legal counsel.
             </p>
           </section>
         )}

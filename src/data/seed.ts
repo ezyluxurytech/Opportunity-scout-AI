@@ -430,7 +430,7 @@ export const INITIAL_USERS: PlatformUser[] = [
 export const DEFAULT_USER_PROFILES: Record<AccountRole, UserProfile> = {
   owner: {
     name: 'Sarah Adeyemi',
-    email: 'owner@opportunityscout.ai',
+    email: 'owner@opportunityscout.com',
     role: 'owner',
     organization: 'SunGrid West Africa',
     location: 'Lagos, Nigeria',
@@ -441,7 +441,7 @@ export const DEFAULT_USER_PROFILES: Record<AccountRole, UserProfile> = {
   },
   investor: {
     name: 'David Mensah',
-    email: 'investor@opportunityscout.ai',
+    email: 'investor@opportunityscout.com',
     role: 'investor',
     organization: 'Horizon Impact Partners',
     location: 'Nairobi, Kenya',
@@ -452,9 +452,9 @@ export const DEFAULT_USER_PROFILES: Record<AccountRole, UserProfile> = {
   },
   admin: {
     name: 'Amara Nwosu',
-    email: 'admin@opportunityscout.ai',
+    email: 'admin@opportunityscout.com',
     role: 'admin',
-    organization: 'OpportunityScout AI Governance',
+    organization: 'OpportunityScout Governance',
     location: 'Lagos / London',
     focusSectors: ['Clean Energy', 'Agriculture', 'Healthcare'],
     preferredLocations: ['All Regions'],
@@ -463,13 +463,13 @@ export const DEFAULT_USER_PROFILES: Record<AccountRole, UserProfile> = {
   },
   scout: {
     name: 'Kofi Mensah',
-    email: 'scout@opportunityscout.ai',
+    email: 'review@opportunityscout.com',
     role: 'scout',
-    organization: 'Regional Opportunity Scout',
+    organization: 'OpportunityScout Operations',
     location: 'Accra, Ghana',
     focusSectors: ['Clean Energy', 'Agriculture', 'Healthcare'],
     preferredLocations: ['West Africa', 'East Africa'],
-    ticketRange: 'Verification & Sourcing',
+    ticketRange: 'Verification & Review',
     plan: 'Free',
   },
 };

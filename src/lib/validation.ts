@@ -16,7 +16,7 @@ export const registerSchema = z
       .regex(/[0-9]/, 'Include at least one number.'),
     confirmPassword: z.string().min(1, 'Please confirm your password.'),
     accountType: z.enum(['investor', 'owner'], {
-      message: 'Select Investor or Opportunity Owner.',
+      message: 'Select either Investor or Opportunity Owner.',
     }),
     agreedToTerms: z.literal(true, {
       message: 'You must agree to the Terms and Privacy Policy.',

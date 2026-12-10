@@ -19,6 +19,130 @@ import type {
 export type PaymentProvider = 'paystack';
 export type PaystackCatalogItemId = 'investor_premium' | 'investor_enterprise' | 'premium_report';
 
+export type PaystackVerificationState =
+  | 'succeeded'
+  | 'pending'
+  | 'failed'
+  | 'cancelled'
+  | 'invalid'
+  | 'not_found'
+  | 'auth_required'
+  | 'unavailable';
+
+export interface PaystackVerificationResult {
+  verified: boolean;
+  paymentStatus: PaystackVerificationState;
+  reference: string;
+  purpose: DbPaymentPurpose;
+  planCode: DbSubscriptionPlan | null;
+  itemLabel: string;
+  amountMinor: number;
+  currency: string;
+  opportunityId: string | null;
+  paidAt: string | null;
+  activated: boolean;
+  alreadyProcessed: boolean;
+  message: string;
+}
+
+export interface PendingPaystackPayment {
+  reference: string;
+  itemId?: PaystackCatalogItemId;
+  opportunityId?: string;
+  savedAt: number;
+}
+
+export class PaystackVerificationError extends Error {
+  readonly paymentStatus: PaystackVerificationState;
+  readonly status?: number;
+  readonly reference?: string;
+
+  constructor(
+    message: string,
+    options: {
+      paymentStatus: PaystackVerificationState;
+      status?: number;
+      reference?: string;
+    }
+  ) {
+    super(message);
+    this.name = 'PaystackVerificationError';
+    this.paymentStatus = options.paymentStatus;
+    this.status = options.status;
+    this.reference = options.reference;
+  }
+}
+
+export const PENDING_PAYSTACK_STORAGE_KEY = 'opportunityscout_pending_paystack_v1';
+const PENDING_PAYSTACK_TTL_MS = 24 * 60 * 60 * 1000;
+const PAYSTACK_REF_REGEX = /^[a-zA-Z0-9._-]{6,120}$/;
+
+export function isValidPaystackReferenceFormat(reference: string | null | undefined): boolean {
+  if (!reference || typeof reference !== 'string') return false;
+  return PAYSTACK_REF_REGEX.test(reference.trim());
+}
+
+export function buildPaystackVerificationPath(reference: string): string {
+  const cleaned = reference.trim();
+  return `/pricing?reference=${encodeURIComponent(cleaned)}`;
+}
+
+export function savePendingPaystackPayment(params: {
+  reference: string;
+  itemId?: PaystackCatalogItemId;
+  opportunityId?: string;
+}): void {
+  if (typeof window === 'undefined') return;
+  const trimmed = params.reference.trim();
+  if (!isValidPaystackReferenceFormat(trimmed)) return;
+  try {
+    const payload: PendingPaystackPayment = {
+      reference: trimmed,
+      itemId: params.itemId,
+      opportunityId: params.opportunityId,
+      savedAt: Date.now(),
+    };
+    window.sessionStorage.setItem(PENDING_PAYSTACK_STORAGE_KEY, JSON.stringify(payload));
+  } catch {
+    // Ignore storage unavailability
+  }
+}
+
+export function getPendingPaystackPayment(): PendingPaystackPayment | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.sessionStorage.getItem(PENDING_PAYSTACK_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<PendingPaystackPayment>;
+    if (!parsed || typeof parsed.reference !== 'string' || !isValidPaystackReferenceFormat(parsed.reference)) {
+      window.sessionStorage.removeItem(PENDING_PAYSTACK_STORAGE_KEY);
+      return null;
+    }
+    const savedAt = typeof parsed.savedAt === 'number' ? parsed.savedAt : Date.now();
+    if (Date.now() - savedAt > PENDING_PAYSTACK_TTL_MS) {
+      window.sessionStorage.removeItem(PENDING_PAYSTACK_STORAGE_KEY);
+      return null;
+    }
+    return {
+      reference: parsed.reference.trim(),
+      itemId: parsed.itemId,
+      opportunityId: parsed.opportunityId,
+      savedAt,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function clearPendingPaystackPayment(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.sessionStorage.removeItem(PENDING_PAYSTACK_STORAGE_KEY);
+  } catch {
+    // Ignore storage unavailability
+  }
+}
+
 export interface PaystackCatalogItem {
   id: PaystackCatalogItemId;
   label: string;
@@ -190,31 +314,90 @@ export async function initializePaystackCheckout(params: {
   if (!isSafePaystackAuthorizationUrl(data.authorizationUrl)) {
     throw new Error('Received an unexpected Paystack checkout redirect URL.');
   }
+  // Persist pending reference before leaving for Paystack so returning or signing back in
+  // can reliably resume server-side payment verification.
+  savePendingPaystackPayment({
+    reference: data.reference,
+    itemId: params.itemId,
+    opportunityId: params.opportunityId,
+  });
   return data;
 }
 
-export async function verifyPaystackPayment(reference: string): Promise<{
-  verified: boolean;
-  reference: string;
-  purpose: DbPaymentPurpose;
-  planCode: DbSubscriptionPlan | null;
-  activated: boolean;
-}> {
+export async function verifyPaystackPayment(reference: string): Promise<PaystackVerificationResult> {
+  const trimmedRef = reference.trim();
+  if (!isValidPaystackReferenceFormat(trimmedRef)) {
+    throw new PaystackVerificationError(
+      'Invalid payment reference format. Please check your transaction link or receipt.',
+      {
+        paymentStatus: 'invalid',
+        status: 400,
+        reference: trimmedRef,
+      }
+    );
+  }
+
   const headers = await getBearerAuthHeaders();
   if (!headers.Authorization) {
-    throw new Error('Please sign in to verify your Paystack payment.');
+    throw new PaystackVerificationError(
+      'Please sign in to complete server-side verification of your Paystack payment.',
+      {
+        paymentStatus: 'auth_required',
+        status: 401,
+        reference: trimmedRef,
+      }
+    );
   }
-  const res = await fetch('/api/payments/paystack/verify', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      ...headers,
-    },
-    body: JSON.stringify({ reference }),
-  });
-  const data = await res.json();
+
+  let res: Response;
+  try {
+    res = await fetch('/api/payments/paystack/verify', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...headers,
+      },
+      body: JSON.stringify({ reference: trimmedRef }),
+      cache: 'no-store',
+    });
+  } catch {
+    throw new PaystackVerificationError(
+      'Unable to reach the payment verification server. Please check your connection and try again.',
+      {
+        paymentStatus: 'unavailable',
+        status: 503,
+        reference: trimmedRef,
+      }
+    );
+  }
+
+  const data = (await res.json().catch(() => ({}))) as Partial<PaystackVerificationResult> & {
+    error?: string;
+    paymentStatus?: PaystackVerificationState;
+  };
+
   if (!res.ok) {
-    throw new Error(data.error || 'Payment verification failed.');
+    const inferredStatus: PaystackVerificationState =
+      data.paymentStatus ??
+      (res.status === 401
+        ? 'auth_required'
+        : res.status === 404
+        ? 'not_found'
+        : res.status === 400 || res.status === 403
+        ? 'invalid'
+        : res.status === 502 || res.status === 503 || res.status === 504
+        ? 'unavailable'
+        : 'failed');
+
+    throw new PaystackVerificationError(
+      data.error || 'Payment verification failed.',
+      {
+        paymentStatus: inferredStatus,
+        status: res.status,
+        reference: trimmedRef,
+      }
+    );
   }
-  return data;
+
+  return data as PaystackVerificationResult;
 }

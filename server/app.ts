@@ -66,7 +66,7 @@ export function resolveCanonicalAppUrl(
 }
 
 /**
- * Creates the reusable Express API application for OpportunityScout AI.
+ * Creates the reusable Express API application for OpportunityScout.
  *
  * Architectural boundary:
  * - Zero Vite dev-server imports and zero app.listen() calls so it runs identically
@@ -94,7 +94,7 @@ export function createApiApp(): express.Express {
   );
 
   app.get('/api/health', (_req, res) => {
-    res.json({ status: 'ok', service: 'OpportunityScout AI' });
+    res.json({ status: 'ok', service: 'OpportunityScout' });
   });
 
   // Safe configuration readiness check (exposes boolean flags only — never secrets)
@@ -137,15 +137,21 @@ export function createApiApp(): express.Express {
     }),
   });
 
+  const oauthOnboardingSchema = z.object({
+    targetRole: z.enum(['investor', 'owner'], {
+      error: 'Account type must be either investor or owner.',
+    }),
+  });
+
   // Public Supabase browser config (Project URL + public anon key ONLY — NEVER service_role)
   app.get('/api/supabase/public-config', (_req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     res.json(getPublicSupabaseConfig());
   });
 
-  // Server-side self-registration endpoint (Investor & Owner ONLY; strictly validated & rate-limited).
-  // Bypasses Supabase's 2-email/hr team-only built-in SMTP restriction by confirming newly created
-  // accounts on creation unless AUTH_REQUIRE_EMAIL_CONFIRMATION=true is explicitly enabled.
+  // Server-side self-registration endpoint (Investor & Owner ONLY; strictly blocks Admin).
+  // Reconciles the newly created profile and role-specific table atomically on creation so the
+  // user's selected role is persisted reliably across refreshes and never lands on the wrong workspace.
   app.post('/api/auth/register', authRegisterRateLimiter, async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
 
@@ -203,11 +209,190 @@ export function createApiApp(): express.Express {
       });
     }
 
+    const createdUserId = data.user?.id ?? null;
+    if (createdUserId) {
+      // Ensure the newly created user's profile and role-specific table match the exact selected role
+      const nowIso = new Date().toISOString();
+      await adminClient
+        .from('profiles')
+        .upsert(
+          {
+            id: createdUserId,
+            email,
+            full_name: fullName,
+            role: accountType,
+            account_status: 'active',
+            email_verified_at: nowIso,
+          },
+          { onConflict: 'id' }
+        );
+
+      if (accountType === 'owner') {
+        await adminClient
+          .from('owner_profiles')
+          .upsert({ user_id: createdUserId }, { onConflict: 'user_id' });
+        await adminClient.from('investor_profiles').delete().eq('user_id', createdUserId);
+      } else {
+        await adminClient
+          .from('investor_profiles')
+          .upsert({ user_id: createdUserId }, { onConflict: 'user_id' });
+      }
+    }
+
     return res.status(201).json({
       autoConfirmed: true,
-      userId: data.user?.id ?? null,
+      userId: createdUserId,
+      role: accountType,
     });
   });
+
+  // Server-validated one-time Google OAuth role onboarding endpoint.
+  // Preserves selected Investor or Opportunity Owner role for genuinely new OAuth accounts within 30 minutes
+  // and zero prior marketplace activity, while NEVER allowing 'admin' or overwriting existing users' roles.
+  app.post(
+    '/api/auth/complete-onboarding',
+    requireAuth,
+    requireActiveAccount,
+    authRegisterRateLimiter,
+    async (req: AuthenticatedRequest, res) => {
+      res.setHeader('Cache-Control', 'no-store');
+
+      const rawBody = (req.body ?? {}) as Record<string, unknown>;
+      const parsed = oauthOnboardingSchema.safeParse({
+        targetRole: rawBody.targetRole ?? rawBody.accountType,
+      });
+      if (!parsed.success) {
+        return res.status(400).json({
+          error: parsed.error.issues[0]?.message || 'Select either Investor or Opportunity Owner.',
+        });
+      }
+
+      const adminClient = getSupabaseAdminClient();
+      if (!adminClient) {
+        return res.status(503).json({ error: 'Onboarding service is not configured.' });
+      }
+
+      const userId = req.authUser!.id;
+      const currentRole = req.authUser!.role;
+      const targetRole = parsed.data.targetRole;
+
+      // Existing non-default accounts (admin, owner, etc.) NEVER have their role overwritten
+      if (currentRole !== 'investor') {
+        return res.json({
+          role: currentRole,
+          applied: false,
+          onboardingApplied: false,
+          alreadyFinalized: true,
+        });
+      }
+
+      // Inspect authoritative auth user record via Supabase Admin API
+      const { data: authRecord, error: authErr } = await adminClient.auth.admin.getUserById(userId);
+      if (authErr || !authRecord?.user) {
+        return res.status(404).json({ error: 'Authentication record not found.' });
+      }
+
+      const authUser = authRecord.user;
+      const appMeta = (authUser.app_metadata ?? {}) as Record<string, unknown>;
+      const userMeta = (authUser.user_metadata ?? {}) as Record<string, unknown>;
+      const providers = Array.isArray(appMeta.providers)
+        ? appMeta.providers.map((p) => String(p).toLowerCase())
+        : [];
+      const identities = Array.isArray(authUser.identities) ? authUser.identities : [];
+
+      const hasEmailIdentity =
+        String(appMeta.provider ?? '').toLowerCase() === 'email' ||
+        providers.includes('email') ||
+        identities.some((ident) => String(ident.provider ?? '').toLowerCase() === 'email');
+
+      const explicitEmailSignupRole =
+        typeof userMeta.account_type === 'string' && userMeta.account_type.trim().length > 0;
+
+      const onboardingFinalizedInMeta = Boolean(appMeta.onboarding_role_finalized);
+
+      // Existing or email-registered accounts retain their current database role untouched
+      if (hasEmailIdentity || explicitEmailSignupRole || onboardingFinalizedInMeta) {
+        return res.json({
+          role: currentRole,
+          applied: false,
+          onboardingApplied: false,
+          alreadyFinalized: true,
+        });
+      }
+
+      // Enforce 30-minute onboarding freshness window from account creation
+      const createdAtMs = Date.parse(authUser.created_at || '');
+      if (Number.isNaN(createdAtMs) || Date.now() - createdAtMs > 30 * 60_000) {
+        return res.json({
+          role: currentRole,
+          applied: false,
+          onboardingApplied: false,
+          alreadyFinalized: true,
+        });
+      }
+
+      // Ensure zero prior marketplace activity before applying initial OAuth role
+      const [opps, saved, interests, conns, msgs, subs, payments] = await Promise.all([
+        adminClient.from('opportunities').select('id', { count: 'exact', head: true }).eq('owner_id', userId),
+        adminClient.from('saved_opportunities').select('id', { count: 'exact', head: true }).eq('user_id', userId),
+        adminClient
+          .from('interest_requests')
+          .select('id', { count: 'exact', head: true })
+          .or(`investor_id.eq.${userId},owner_id.eq.${userId}`),
+        adminClient
+          .from('connections')
+          .select('id', { count: 'exact', head: true })
+          .or(`investor_id.eq.${userId},owner_id.eq.${userId}`),
+        adminClient.from('messages').select('id', { count: 'exact', head: true }).eq('sender_id', userId),
+        adminClient.from('subscriptions').select('id', { count: 'exact', head: true }).eq('user_id', userId),
+        adminClient.from('payment_records').select('id', { count: 'exact', head: true }).eq('user_id', userId),
+      ]);
+
+      const hasActivity = [opps, saved, interests, conns, msgs, subs, payments].some(
+        (r) => (r.count ?? 0) > 0
+      );
+      if (hasActivity) {
+        return res.json({
+          role: currentRole,
+          applied: false,
+          onboardingApplied: false,
+          alreadyFinalized: true,
+        });
+      }
+
+      // Update profile & owner_profiles for Opportunity Owner; lock app_metadata so it is single-use
+      if (targetRole === 'owner') {
+        const { error: updateErr } = await adminClient
+          .from('profiles')
+          .update({ role: 'owner' })
+          .eq('id', userId);
+        if (updateErr) {
+          return res.status(500).json({ error: 'Unable to finalize account role.' });
+        }
+
+        await adminClient.from('investor_profiles').delete().eq('user_id', userId);
+        await adminClient
+          .from('owner_profiles')
+          .upsert({ user_id: userId }, { onConflict: 'user_id' });
+      }
+
+      // Mark onboarding finalized in server-controlled app_metadata (client cannot modify app_metadata)
+      await adminClient.auth.admin.updateUserById(userId, {
+        app_metadata: {
+          ...appMeta,
+          onboarding_role_finalized: true,
+          onboarding_role: targetRole,
+        },
+      });
+
+      return res.json({
+        role: targetRole,
+        applied: true,
+        onboardingApplied: true,
+        alreadyFinalized: false,
+      });
+    }
+  );
 
   // Protected runtime environment readiness check (names & booleans ONLY — ZERO secret values).
   // Accessible only via direct non-proxied localhost in dev OR by an authenticated active admin.
@@ -500,14 +685,21 @@ export function createApiApp(): express.Express {
   });
 
   app.post('/api/payments/paystack/verify', requireAuth, requireActiveAccount, async (req: AuthenticatedRequest, res) => {
+    res.setHeader('Cache-Control', 'no-store');
     const { reference } = (req.body ?? {}) as { reference?: string };
     if (!reference || !isValidPaystackReference(reference)) {
-      return res.status(400).json({ error: 'Valid Paystack transaction reference is required.' });
+      return res.status(400).json({
+        error: 'Valid Paystack transaction reference is required.',
+        paymentStatus: 'invalid',
+      });
     }
 
     const verifyResult = await fetchVerifiedPaystackTransaction(reference);
     if ('error' in verifyResult) {
-      return res.status(verifyResult.status).json({ error: verifyResult.error });
+      return res.status(verifyResult.status).json({
+        error: verifyResult.error,
+        paymentStatus: verifyResult.paymentStatus,
+      });
     }
 
     const reconciled = await reconcileVerifiedPaystackTransaction({
@@ -518,14 +710,17 @@ export function createApiApp(): express.Express {
     });
 
     if ('error' in reconciled) {
-      return res.status(reconciled.status).json({ error: reconciled.error });
+      return res.status(reconciled.status).json({
+        error: reconciled.error,
+        paymentStatus: reconciled.paymentStatus,
+      });
     }
 
     return res.json(reconciled);
   });
 
-  // Paystack webhook handler — prepared with HMAC-SHA512 raw-body verification,
-  // intentionally disabled by default until PAYSTACK_WEBHOOK_ENABLED="true" is approved.
+  // Paystack webhook handler — HMAC-SHA512 raw-body signature verification with idempotent reconciliation.
+  // Intentionally gated by PAYSTACK_WEBHOOK_ENABLED="true" until webhooks are enabled for the environment.
   app.post('/api/payments/paystack/webhook', async (req, res) => {
     if (!isPaystackWebhookEnabled()) {
       return res.status(503).json({
@@ -547,14 +742,18 @@ export function createApiApp(): express.Express {
     };
 
     if (
-      event.event === 'charge.success' &&
+      (event.event === 'charge.success' || event.event === 'charge.failed') &&
       event.data?.reference &&
       isValidPaystackReference(event.data.reference) &&
       event.data.metadata?.user_id &&
       UUID_PATTERN.test(event.data.metadata.user_id)
     ) {
+      const normalizedTx: PaystackVerifiedTransaction = {
+        ...event.data,
+        status: event.event === 'charge.failed' ? 'failed' : event.data.status,
+      };
       const reconciled = await reconcileVerifiedPaystackTransaction({
-        transaction: event.data,
+        transaction: normalizedTx,
         expectedUserId: event.data.metadata.user_id,
         mode: getPaystackMode(),
         webhookEventId: event.data.id ? `paystack_${event.data.id}` : `paystack_ref_${event.data.reference}`,

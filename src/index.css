@@ -2,7 +2,7 @@
 @custom-variant dark (&:where(.dark, .dark *));
 
 @theme {
-  /* Approved OpportunityScout AI Brand Palette */
+  /* Approved OpportunityScout Brand Palette */
   --color-cream: #F7F4EE;
   --color-gold-accent: #A58A58;
   --color-gold-hover: #8C7346;

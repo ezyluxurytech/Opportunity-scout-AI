@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Link, Route, Routes, useLocation } from 'react-router-dom';
 import {
   DEFAULT_USER_PROFILES,
@@ -91,6 +91,7 @@ export default function App() {
   const [currentUserId, setCurrentUserId] = useState<string | null>(null);
   const [currentRole, setCurrentRole] = useState<AccountRole | null>(null);
   const [userProfiles, setUserProfiles] = useState<Record<AccountRole, UserProfile>>(DEFAULT_USER_PROFILES);
+  const refreshWorkspaceRef = useRef<(() => Promise<void>) | null>(null);
 
   // Application data state (hydrates from Supabase PostgreSQL under RLS when configured;
   // never falls back to hardcoded demo data when live Supabase mode is active)
@@ -133,8 +134,9 @@ export default function App() {
         if (!client || !active) return;
 
         const refreshAllData = async () => {
+          let liveProfile: Awaited<ReturnType<typeof loadCurrentLiveAuthProfile>> = null;
           try {
-            const liveProfile = await loadCurrentLiveAuthProfile(client);
+            liveProfile = await loadCurrentLiveAuthProfile(client);
             if (!active) return;
 
             if (liveProfile) {
@@ -142,16 +144,26 @@ export default function App() {
               setCurrentRole(liveProfile.role);
               setUserProfiles((prev) => ({
                 ...prev,
-                [liveProfile.role]: liveProfile.profile,
+                [liveProfile!.role]: liveProfile!.profile,
               }));
             } else {
               setCurrentUserId(null);
               setCurrentRole(null);
             }
+          } catch (err) {
+            console.error('Supabase auth profile sync error:', err instanceof Error ? err.message : 'Unknown error');
+            if (active) {
+              setCurrentUserId(null);
+              setCurrentRole(null);
+            }
+            return;
+          }
 
+          // Isolate secondary workspace queries so a transient data fetch error
+          // never logs out a valid authenticated Investor, Owner, Scout, or Admin session.
+          try {
             const liveOpps = await fetchLiveOpportunities(client);
             if (!active) return;
-            // Authoritative live result (empty array if database has no published records yet)
             setOpportunities(liveOpps);
 
             if (liveProfile) {
@@ -185,19 +197,25 @@ export default function App() {
               setPlatformUsers([]);
             }
           } catch (err) {
-            console.error('Supabase sync error:', err instanceof Error ? err.message : 'Unknown error');
-            if (active) {
-              setCurrentUserId(null);
-              setCurrentRole(null);
-            }
+            console.error('Supabase workspace data sync error:', err instanceof Error ? err.message : 'Unknown error');
           }
         };
 
-        await refreshAllData();
+        refreshWorkspaceRef.current = refreshAllData;
+
+        // Defer initial hydration while /auth/callback is actively finalizing OAuth role onboarding
+        if (window.location.pathname !== ROUTES.authCallback) {
+          await refreshAllData();
+        }
 
         const { data: authSub } = client.auth.onAuthStateChange((event) => {
-          // INITIAL_SESSION was already hydrated by refreshAllData() above
+          // INITIAL_SESSION was already handled above
           if (event === 'INITIAL_SESSION') return;
+          // While AuthCallbackPage is exchanging the OAuth code and applying single-use role onboarding,
+          // defer refreshing until onboarding finishes so a new Owner/Scout does not briefly hydrate as Investor.
+          if (window.location.pathname === ROUTES.authCallback && event !== 'SIGNED_OUT') {
+            return;
+          }
           void refreshAllData();
         });
         unsubscribe = () => authSub.subscription.unsubscribe();
@@ -247,6 +265,9 @@ export default function App() {
         },
       }));
     }
+    if (isLiveSupabaseEnabled() && refreshWorkspaceRef.current) {
+      void refreshWorkspaceRef.current();
+    }
   };
 
   const handleSwitchRole = (nextRole: AccountRole) => {
@@ -260,6 +281,7 @@ export default function App() {
   const handleLogout = () => {
     setCurrentUserId(null);
     setCurrentRole(null);
+    setUserProfiles(DEFAULT_USER_PROFILES);
     if (isLiveSupabaseEnabled()) {
       setSavedIds([]);
       setInterestRequests([]);
@@ -688,7 +710,7 @@ export default function App() {
           }
         />
 
-        {/* PUBLIC UTILITY & AI PREVIEW WORKSPACE */}
+        {/* PUBLIC UTILITY & EVALUATION WORKSPACE */}
         <Route
           path={ROUTES.aiAnalysis}
           element={
@@ -824,7 +846,7 @@ export default function App() {
                     Page Not Found
                   </h1>
                   <p className="font-body text-body-md text-light-on-surface-variant">
-                    The page you requested could not be found on OpportunityScout AI.
+                    The page you requested could not be found on OpportunityScout.
                   </p>
                   <div className="flex flex-wrap justify-center gap-3 pt-2">
                     <Link to={ROUTES.home}>

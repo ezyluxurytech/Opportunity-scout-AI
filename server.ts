@@ -34,7 +34,7 @@ async function startServer() {
   }
 
   const httpServer = app.listen(PORT, '0.0.0.0', () => {
-    console.log(`OpportunityScout AI server listening on http://localhost:${PORT}`);
+    console.log(`OpportunityScout server listening on http://localhost:${PORT}`);
   });
 
   if (process.env.NODE_ENV !== 'production') {

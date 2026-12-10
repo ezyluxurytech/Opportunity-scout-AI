@@ -11,7 +11,7 @@ import type {
  * Server-Only Paystack Payment Gateway Module (Test Mode Enforced)
  *
  * Security invariants:
- * - Paystack is the sole payment provider for OpportunityScout AI.
+ * - Paystack is the sole payment provider for OpportunityScout.
  * - Secret keys (PAYSTACK_SECRET_KEY, PAYSTACK_WEBHOOK_SECRET) live strictly in Express process.env.
  * - While PAYSTACK_MODE !== 'live' (default 'test'), any live key (sk_live_*) is rejected
  *   to guarantee no accidental live charges during development.
@@ -361,42 +361,122 @@ export async function initializePaystackTransaction(params: {
   };
 }
 
+export type PaystackVerificationState =
+  | 'succeeded'
+  | 'pending'
+  | 'failed'
+  | 'cancelled'
+  | 'invalid'
+  | 'not_found'
+  | 'unavailable';
+
+export interface ReconciledPaystackResult {
+  verified: boolean;
+  paymentStatus: 'succeeded' | 'pending' | 'failed' | 'cancelled';
+  reference: string;
+  purpose: DbPaymentPurpose;
+  planCode: DbSubscriptionPlan | null;
+  itemLabel: string;
+  amountMinor: number;
+  currency: string;
+  opportunityId: string | null;
+  paidAt: string | null;
+  activated: boolean;
+  alreadyProcessed: boolean;
+  message: string;
+}
+
+/**
+ * Classifies a Paystack transaction status into a clear user-facing payment state.
+ */
+export function classifyPaystackTransactionStatus(
+  rawStatus: string | undefined
+): 'succeeded' | 'pending' | 'failed' | 'cancelled' {
+  const normalized = (rawStatus || '').trim().toLowerCase();
+  if (normalized === 'success') return 'succeeded';
+  if (
+    normalized === 'pending' ||
+    normalized === 'ongoing' ||
+    normalized === 'processing' ||
+    normalized === 'queued'
+  ) {
+    return 'pending';
+  }
+  if (normalized === 'abandoned' || normalized === 'reversed' || normalized === 'cancelled') {
+    return 'cancelled';
+  }
+  return 'failed';
+}
+
 /**
  * Verifies a Paystack transaction directly with Paystack's Verify API server-side.
+ * Distinguishes invalid references (400), missing/expired transactions (404),
+ * and Paystack gateway unavailability (502/503).
  */
 export async function fetchVerifiedPaystackTransaction(
   reference: string
-): Promise<{ transaction: PaystackVerifiedTransaction; mode: PaystackMode } | { error: string; status: number }> {
+): Promise<
+  | { transaction: PaystackVerifiedTransaction; mode: PaystackMode }
+  | { error: string; status: number; paymentStatus: PaystackVerificationState }
+> {
   if (!isValidPaystackReference(reference)) {
-    return { error: 'Invalid Paystack payment reference format.', status: 400 };
+    return {
+      error: 'Invalid Paystack payment reference format.',
+      status: 400,
+      paymentStatus: 'invalid',
+    };
   }
 
   const mode = getPaystackMode();
   const keyResult = resolvePaystackSecretKey(process.env.PAYSTACK_SECRET_KEY, mode);
   if ('error' in keyResult) {
-    return keyResult;
+    return { ...keyResult, paymentStatus: 'unavailable' };
   }
 
-  const response = await fetch(
-    `${PAYSTACK_API_BASE}/transaction/verify/${encodeURIComponent(reference)}`,
-    {
-      method: 'GET',
-      headers: {
-        Authorization: `Bearer ${keyResult.key}`,
-      },
-    }
-  );
+  let response: globalThis.Response;
+  try {
+    response = await fetch(
+      `${PAYSTACK_API_BASE}/transaction/verify/${encodeURIComponent(reference)}`,
+      {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${keyResult.key}`,
+        },
+      }
+    );
+  } catch {
+    return {
+      error: 'Unable to reach Paystack verification service right now. Please try again shortly.',
+      status: 503,
+      paymentStatus: 'unavailable',
+    };
+  }
 
-  const payload = (await response.json()) as {
+  const payload = (await response.json().catch(() => ({}))) as {
     status?: boolean;
     message?: string;
     data?: PaystackVerifiedTransaction;
   };
 
   if (!response.ok || !payload.status || !payload.data) {
+    const msgLower = (payload.message || '').toLowerCase();
+    const isNotFound =
+      response.status === 404 ||
+      msgLower.includes('not found') ||
+      msgLower.includes('invalid transaction reference') ||
+      msgLower.includes('could not find');
+    if (isNotFound) {
+      return {
+        error: 'This Paystack transaction reference was not found or has expired.',
+        status: 404,
+        paymentStatus: 'not_found',
+      };
+    }
+
     return {
-      error: payload.message || 'Unable to verify Paystack transaction.',
-      status: 502,
+      error: payload.message || 'Unable to verify Paystack transaction right now.',
+      status: response.status >= 500 ? 503 : 502,
+      paymentStatus: 'unavailable',
     };
   }
 
@@ -405,7 +485,14 @@ export async function fetchVerifiedPaystackTransaction(
 
 /**
  * Reconciles a verified Paystack transaction into Supabase PostgreSQL via adminSupabase.
- * Activates subscriptions ONLY after validatePaystackTransactionForActivation passes.
+ *
+ * Security & Idempotency Guarantees:
+ * - Never activates a subscription or report unless Paystack status === 'success',
+ *   transaction domain matches mode, ownership matches expectedUserId, and amount/currency
+ *   match server-side PAYSTACK_CATALOG.
+ * - Strictly idempotent: repeated callbacks, browser refreshes, and duplicate webhooks
+ *   short-circuit safely without creating duplicate payment records or re-extending subscriptions.
+ * - Cross-user hijacking is blocked against both transaction metadata and existing DB records.
  */
 export async function reconcileVerifiedPaystackTransaction(params: {
   transaction: PaystackVerifiedTransaction;
@@ -414,21 +501,179 @@ export async function reconcileVerifiedPaystackTransaction(params: {
   webhookEventId?: string | null;
   adminSupabase: SupabaseClient<Database> | null;
 }): Promise<
-  | {
-      verified: true;
-      reference: string;
-      purpose: DbPaymentPurpose;
-      planCode: DbSubscriptionPlan | null;
-      activated: boolean;
-    }
-  | { error: string; status: number }
+  | ReconciledPaystackResult
+  | { error: string; status: number; paymentStatus: PaystackVerificationState }
 > {
   const rawItemId = params.transaction.metadata?.item_id as PaystackCatalogItemId | undefined;
   if (!rawItemId || !(rawItemId in PAYSTACK_CATALOG)) {
-    return { error: 'Unrecognized Paystack catalog item in transaction metadata.', status: 400 };
+    return {
+      error: 'Unrecognized Paystack billing item in transaction metadata.',
+      status: 400,
+      paymentStatus: 'invalid',
+    };
   }
 
   const expectedItem = PAYSTACK_CATALOG[rawItemId];
+  const txOpportunityId = params.transaction.metadata?.opportunity_id ?? null;
+
+  // Verify transaction ownership BEFORE disclosing or updating any transaction state
+  if (params.transaction.metadata?.user_id !== params.expectedUserId) {
+    return {
+      error: 'Payment reference does not belong to the authenticated account.',
+      status: 403,
+      paymentStatus: 'invalid',
+    };
+  }
+
+  // Idempotency & DB ownership cross-check against existing payment_records row
+  let existingRecord:
+    | {
+        id: string;
+        user_id: string;
+        status: string;
+        amount_minor: number;
+        currency: string;
+        purpose: DbPaymentPurpose;
+        opportunity_id: string | null;
+        paid_at: string | null;
+        webhook_event_id: string | null;
+      }
+    | null = null;
+
+  if (params.adminSupabase) {
+    const { data: existingByRef } = await params.adminSupabase
+      .from('payment_records')
+      .select('id, user_id, status, amount_minor, currency, purpose, opportunity_id, paid_at, webhook_event_id')
+      .eq('provider_reference', params.transaction.reference)
+      .maybeSingle();
+
+    if (existingByRef) {
+      if (existingByRef.user_id !== params.expectedUserId) {
+        return {
+          error: 'Payment reference does not belong to the authenticated account.',
+          status: 403,
+          paymentStatus: 'invalid',
+        };
+      }
+      existingRecord = existingByRef;
+    }
+
+    // Duplicate webhook delivery short-circuit
+    if (!existingRecord && params.webhookEventId) {
+      const { data: existingByWebhook } = await params.adminSupabase
+        .from('payment_records')
+        .select('id, user_id, status, amount_minor, currency, purpose, opportunity_id, paid_at, webhook_event_id')
+        .eq('webhook_event_id', params.webhookEventId)
+        .maybeSingle();
+
+      if (existingByWebhook) {
+        if (existingByWebhook.user_id !== params.expectedUserId) {
+          return {
+            error: 'Webhook payment event does not belong to the expected user.',
+            status: 403,
+            paymentStatus: 'invalid',
+          };
+        }
+        existingRecord = existingByWebhook;
+      }
+    }
+
+    // If this payment was already verified and succeeded, return idempotently without double-activating
+    if (existingRecord && existingRecord.status === 'succeeded') {
+      return {
+        verified: true,
+        paymentStatus: 'succeeded',
+        reference: params.transaction.reference,
+        purpose: expectedItem.purpose,
+        planCode: expectedItem.planCode ?? null,
+        itemLabel: expectedItem.label,
+        amountMinor: existingRecord.amount_minor,
+        currency: existingRecord.currency,
+        opportunityId: existingRecord.opportunity_id ?? txOpportunityId,
+        paidAt: existingRecord.paid_at,
+        activated: true,
+        alreadyProcessed: true,
+        message:
+          expectedItem.purpose === 'premium_report'
+            ? 'This payment was already verified and your Premium Due-Diligence Report is unlocked.'
+            : `This payment was already verified and your ${expectedItem.label} is active.`,
+      };
+    }
+  }
+
+  // Classify non-success Paystack statuses honestly without ever activating
+  const classifiedStatus = classifyPaystackTransactionStatus(params.transaction.status);
+
+  if (classifiedStatus === 'pending') {
+    return {
+      verified: false,
+      paymentStatus: 'pending',
+      reference: params.transaction.reference,
+      purpose: expectedItem.purpose,
+      planCode: expectedItem.planCode ?? null,
+      itemLabel: expectedItem.label,
+      amountMinor: typeof params.transaction.amount === 'number' ? params.transaction.amount : expectedItem.amountMinor,
+      currency: (params.transaction.currency || expectedItem.currency).toUpperCase(),
+      opportunityId: txOpportunityId,
+      paidAt: null,
+      activated: false,
+      alreadyProcessed: false,
+      message:
+        'Your Paystack payment is still pending confirmation. Please wait a few moments and check status again.',
+    };
+  }
+
+  if (classifiedStatus === 'cancelled' || classifiedStatus === 'failed') {
+    if (params.adminSupabase) {
+      await params.adminSupabase.from('payment_records').upsert(
+        {
+          user_id: params.expectedUserId,
+          opportunity_id: txOpportunityId,
+          provider: 'paystack',
+          purpose: expectedItem.purpose,
+          provider_reference: params.transaction.reference,
+          webhook_event_id: params.webhookEventId ?? existingRecord?.webhook_event_id ?? null,
+          amount_minor:
+            typeof params.transaction.amount === 'number'
+              ? params.transaction.amount
+              : expectedItem.amountMinor,
+          currency: (params.transaction.currency || expectedItem.currency).toUpperCase(),
+          status: 'failed',
+          metadata: {
+            item_id: expectedItem.id,
+            plan_code: expectedItem.planCode ?? null,
+            paystack_status: params.transaction.status,
+            domain: params.transaction.domain,
+          } as unknown as Json,
+        },
+        { onConflict: 'provider_reference' }
+      );
+    }
+
+    return {
+      verified: false,
+      paymentStatus: classifiedStatus,
+      reference: params.transaction.reference,
+      purpose: expectedItem.purpose,
+      planCode: expectedItem.planCode ?? null,
+      itemLabel: expectedItem.label,
+      amountMinor:
+        typeof params.transaction.amount === 'number'
+          ? params.transaction.amount
+          : expectedItem.amountMinor,
+      currency: (params.transaction.currency || expectedItem.currency).toUpperCase(),
+      opportunityId: txOpportunityId,
+      paidAt: null,
+      activated: false,
+      alreadyProcessed: false,
+      message:
+        classifiedStatus === 'cancelled'
+          ? 'Your Paystack payment was cancelled before completion. No charge was activated.'
+          : 'Your Paystack payment failed and was not activated. Please try again with a different payment method.',
+    };
+  }
+
+  // Status is 'success' — run full strict activation gate
   const validation = validatePaystackTransactionForActivation({
     transaction: params.transaction,
     expectedUserId: params.expectedUserId,
@@ -437,11 +682,16 @@ export async function reconcileVerifiedPaystackTransaction(params: {
   });
 
   if (!validation.ok) {
-    return { error: validation.reason, status: 402 };
+    return {
+      error: validation.reason,
+      status: 402,
+      paymentStatus: 'failed',
+    };
   }
 
   const now = new Date();
   const periodEnd = new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000);
+  const paidAtIso = params.transaction.paid_at || now.toISOString();
   let subscriptionId: string | null = null;
 
   if (params.adminSupabase) {
@@ -487,19 +737,23 @@ export async function reconcileVerifiedPaystackTransaction(params: {
       }
     }
 
-    await params.adminSupabase.from('payment_records').upsert(
+    // Migration 0001 already enforces UNIQUE constraints on both provider_reference and
+    // webhook_event_id in public.payment_records (PostgreSQL UNIQUE permits multiple NULLs).
+    // If two concurrent webhook deliveries race past the initial SELECT, catch PostgreSQL
+    // unique-violation 23505 cleanly and return an idempotent already-processed response.
+    const upsertResult = await params.adminSupabase.from('payment_records').upsert(
       {
         user_id: params.expectedUserId,
         subscription_id: subscriptionId,
-        opportunity_id: params.transaction.metadata?.opportunity_id ?? null,
+        opportunity_id: txOpportunityId,
         provider: 'paystack',
         purpose: expectedItem.purpose,
         provider_reference: params.transaction.reference,
-        webhook_event_id: params.webhookEventId ?? null,
+        webhook_event_id: params.webhookEventId ?? existingRecord?.webhook_event_id ?? null,
         amount_minor: params.transaction.amount,
         currency: params.transaction.currency.toUpperCase(),
         status: 'succeeded',
-        paid_at: params.transaction.paid_at || now.toISOString(),
+        paid_at: paidAtIso,
         metadata: {
           item_id: expectedItem.id,
           plan_code: expectedItem.planCode ?? null,
@@ -508,13 +762,46 @@ export async function reconcileVerifiedPaystackTransaction(params: {
       },
       { onConflict: 'provider_reference' }
     );
+
+    const upsertErr =
+      upsertResult && typeof upsertResult === 'object' && 'error' in upsertResult
+        ? (upsertResult as { error?: { code?: string; message?: string } | null }).error
+        : null;
+    if (upsertErr?.code === '23505') {
+      return {
+        verified: true,
+        paymentStatus: 'succeeded',
+        reference: params.transaction.reference,
+        purpose: expectedItem.purpose,
+        planCode: expectedItem.planCode ?? null,
+        itemLabel: expectedItem.label,
+        amountMinor: params.transaction.amount,
+        currency: params.transaction.currency.toUpperCase(),
+        opportunityId: txOpportunityId,
+        paidAt: paidAtIso,
+        activated: false,
+        alreadyProcessed: true,
+        message: `Payment ${params.transaction.reference} was already verified and activated.`,
+      };
+    }
   }
 
   return {
     verified: true,
+    paymentStatus: 'succeeded',
     reference: params.transaction.reference,
     purpose: expectedItem.purpose,
     planCode: expectedItem.planCode ?? null,
+    itemLabel: expectedItem.label,
+    amountMinor: params.transaction.amount,
+    currency: params.transaction.currency.toUpperCase(),
+    opportunityId: txOpportunityId,
+    paidAt: paidAtIso,
     activated: true,
+    alreadyProcessed: false,
+    message:
+      expectedItem.purpose === 'premium_report'
+        ? 'Payment verified! Your Premium Due-Diligence Report is now unlocked.'
+        : `Payment verified! Your ${expectedItem.label} is now active.`,
   };
 }

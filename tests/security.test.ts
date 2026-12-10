@@ -11,9 +11,11 @@ import {
   isSafeConfinedStoragePath,
 } from '../server/middleware/auth';
 import {
+  classifyPaystackTransactionStatus,
   getPaystackStatus,
   isValidPaystackReference,
   PAYSTACK_CATALOG,
+  reconcileVerifiedPaystackTransaction,
   resolvePaystackSecretKey,
   validatePaystackTransactionForActivation,
   verifyPaystackWebhookSignature,
@@ -1378,6 +1380,342 @@ describe('Vercel Production Deployment Readiness, Serverless Isolation & Auth Hy
     expect(appFile).toContain('isLoading={authHydrating}');
     expect(protectedRoute).toContain('if (isLoading && !currentRole)');
     expect(pkg.engines?.node).toBe('22.x');
+  });
+});
+
+// ============================================================================
+// 8. PAYSTACK VERIFICATION STATUSES, STRICT IDEMPOTENCY & REFERENCE PRESERVATION
+// ============================================================================
+describe('Paystack Verification Statuses, Idempotency & Reference Preservation', () => {
+  function createMockPaystackAdminDb() {
+    const paymentRecords: Array<Record<string, unknown>> = [];
+    const subscriptions: Array<Record<string, unknown>> = [];
+    const notifications: Array<Record<string, unknown>> = [];
+    const auditLogs: Array<Record<string, unknown>> = [];
+
+    let paymentInsertCount = 0;
+    let subscriptionWriteCount = 0;
+
+    const adminClient = {
+      from(table: string) {
+        if (table === 'payment_records') {
+          return {
+            select(_cols?: string) {
+              const filters: Array<[string, unknown]> = [];
+              const query = {
+                eq(col: string, val: unknown) {
+                  filters.push([col, val]);
+                  return query;
+                },
+                async maybeSingle() {
+                  const found =
+                    paymentRecords.find((r) => filters.every(([k, v]) => r[k] === v)) ?? null;
+                  return { data: found, error: null };
+                },
+              };
+              return query;
+            },
+            insert(row: Record<string, unknown>) {
+              paymentInsertCount += 1;
+              const created = { id: `pay-${paymentRecords.length + 1}`, ...row };
+              paymentRecords.push(created);
+              return Promise.resolve({ data: created, error: null });
+            },
+            upsert(row: Record<string, unknown>, opts?: { onConflict?: string }) {
+              const conflictKey = opts?.onConflict || 'provider_reference';
+              const existing = paymentRecords.find((r) => r[conflictKey] === row[conflictKey]);
+              if (existing) {
+                Object.assign(existing, row);
+                return Promise.resolve({ data: existing, error: null });
+              }
+              paymentInsertCount += 1;
+              const created = { id: `pay-${paymentRecords.length + 1}`, ...row };
+              paymentRecords.push(created);
+              return Promise.resolve({ data: created, error: null });
+            },
+            update(patch: Record<string, unknown>) {
+              return {
+                eq(col: string, val: unknown) {
+                  const target = paymentRecords.find((r) => r[col] === val);
+                  if (target) Object.assign(target, patch);
+                  return Promise.resolve({ data: target ?? null, error: null });
+                },
+              };
+            },
+          };
+        }
+
+        if (table === 'subscriptions') {
+          return {
+            select(_cols?: string) {
+              const filters: Array<[string, unknown]> = [];
+              const query = {
+                eq(col: string, val: unknown) {
+                  filters.push([col, val]);
+                  return query;
+                },
+                order() {
+                  return query;
+                },
+                limit() {
+                  return query;
+                },
+                async maybeSingle() {
+                  const found =
+                    subscriptions.find((s) => filters.every(([k, v]) => s[k] === v)) ?? null;
+                  return { data: found, error: null };
+                },
+              };
+              return query;
+            },
+            insert(row: Record<string, unknown>) {
+              subscriptionWriteCount += 1;
+              const created = { id: `sub-${subscriptions.length + 1}`, ...row };
+              subscriptions.push(created);
+              return {
+                select(_cols?: string) {
+                  return {
+                    async single() {
+                      return { data: created, error: null };
+                    },
+                    async maybeSingle() {
+                      return { data: created, error: null };
+                    },
+                  };
+                },
+              };
+            },
+            update(patch: Record<string, unknown>) {
+              return {
+                eq(col: string, val: unknown) {
+                  subscriptionWriteCount += 1;
+                  const target = subscriptions.find((s) => s[col] === val);
+                  if (target) Object.assign(target, patch);
+                  return Promise.resolve({ data: target ?? null, error: null });
+                },
+              };
+            },
+          };
+        }
+
+        if (table === 'notifications') {
+          return {
+            insert(row: Record<string, unknown>) {
+              notifications.push(row);
+              return Promise.resolve({ data: row, error: null });
+            },
+          };
+        }
+
+        if (table === 'admin_audit_logs') {
+          return {
+            insert(row: Record<string, unknown>) {
+              auditLogs.push(row);
+              return Promise.resolve({ data: row, error: null });
+            },
+          };
+        }
+
+        throw new Error(`Unexpected mock table: ${table}`);
+      },
+    };
+
+    return {
+      adminClient: adminClient as never,
+      paymentRecords,
+      subscriptions,
+      notifications,
+      auditLogs,
+      getPaymentInsertCount: () => paymentInsertCount,
+      getSubscriptionWriteCount: () => subscriptionWriteCount,
+    };
+  }
+
+  it('classifies all Paystack transaction states accurately', () => {
+    expect(classifyPaystackTransactionStatus('success')).toBe('succeeded');
+    expect(classifyPaystackTransactionStatus('pending')).toBe('pending');
+    expect(classifyPaystackTransactionStatus('ongoing')).toBe('pending');
+    expect(classifyPaystackTransactionStatus('processing')).toBe('pending');
+    expect(classifyPaystackTransactionStatus('queued')).toBe('pending');
+    expect(classifyPaystackTransactionStatus('abandoned')).toBe('cancelled');
+    expect(classifyPaystackTransactionStatus('cancelled')).toBe('cancelled');
+    expect(classifyPaystackTransactionStatus('reversed')).toBe('cancelled');
+    expect(classifyPaystackTransactionStatus('failed')).toBe('failed');
+  });
+
+  it('enforces strict idempotency on repeated callbacks, browser refreshes, and duplicate webhooks', async () => {
+    const db = createMockPaystackAdminDb();
+    const item = PAYSTACK_CATALOG.investor_premium;
+    const tx = {
+      reference: 'OSA_SUB_1733550000_idemp01',
+      status: 'success',
+      domain: 'test',
+      amount: item.amountMinor,
+      currency: 'NGN',
+      paid_at: '2026-12-10T10:00:00.000Z',
+      metadata: {
+        user_id: VALID_UUID_1,
+        item_id: item.id,
+        purpose: item.purpose,
+        plan_code: item.planCode,
+      },
+    };
+
+    // 1. First verification activates subscription once
+    const first = await reconcileVerifiedPaystackTransaction({
+      adminSupabase: db.adminClient,
+      transaction: tx,
+      expectedUserId: VALID_UUID_1,
+      mode: 'test',
+    });
+    expect('error' in first).toBe(false);
+    if (!('error' in first)) {
+      expect(first.verified).toBe(true);
+      expect(first.paymentStatus).toBe('succeeded');
+      expect(first.activated).toBe(true);
+      expect(first.alreadyProcessed).toBe(false);
+      expect(first.currency).toBe('NGN');
+      expect(first.amountMinor).toBe(2_500_000);
+    }
+    expect(db.paymentRecords.length).toBe(1);
+    expect(db.subscriptions.length).toBe(1);
+    expect(db.getPaymentInsertCount()).toBe(1);
+    expect(db.getSubscriptionWriteCount()).toBe(1);
+
+    // 2. Repeated callback / page refresh does NOT insert duplicate payment or double-activate
+    const second = await reconcileVerifiedPaystackTransaction({
+      adminSupabase: db.adminClient,
+      transaction: tx,
+      expectedUserId: VALID_UUID_1,
+      mode: 'test',
+    });
+    expect('error' in second).toBe(false);
+    if (!('error' in second)) {
+      expect(second.verified).toBe(true);
+      expect(second.paymentStatus).toBe('succeeded');
+      expect(second.alreadyProcessed).toBe(true);
+      expect(second.activated).toBe(true);
+    }
+    expect(db.paymentRecords.length).toBe(1);
+    expect(db.subscriptions.length).toBe(1);
+    expect(db.getPaymentInsertCount()).toBe(1);
+    expect(db.getSubscriptionWriteCount()).toBe(1);
+
+    // 3. Repeated webhook with same reference or webhook_event_id stays strictly idempotent
+    const webhookDup = await reconcileVerifiedPaystackTransaction({
+      adminSupabase: db.adminClient,
+      transaction: tx,
+      expectedUserId: VALID_UUID_1,
+      mode: 'test',
+      webhookEventId: 'evt_paystack_001',
+    });
+    expect('error' in webhookDup).toBe(false);
+    if (!('error' in webhookDup)) {
+      expect(webhookDup.alreadyProcessed).toBe(true);
+    }
+    expect(db.paymentRecords.length).toBe(1);
+    expect(db.getSubscriptionWriteCount()).toBe(1);
+
+    // 4. Cross-user verification attempt on existing reference is strictly blocked (403)
+    const hijack = await reconcileVerifiedPaystackTransaction({
+      adminSupabase: db.adminClient,
+      transaction: tx,
+      expectedUserId: VALID_UUID_2,
+      mode: 'test',
+    });
+    expect('error' in hijack).toBe(true);
+    if ('error' in hijack) {
+      expect(hijack.status).toBe(403);
+    }
+  });
+
+  it('handles failed, cancelled, and pending payments honestly without activating subscriptions', async () => {
+    const db = createMockPaystackAdminDb();
+    const item = PAYSTACK_CATALOG.investor_enterprise;
+    const baseTx = {
+      domain: 'test',
+      amount: item.amountMinor,
+      currency: 'NGN',
+      metadata: {
+        user_id: VALID_UUID_1,
+        item_id: item.id,
+        purpose: item.purpose,
+        plan_code: item.planCode,
+      },
+    };
+
+    // Pending payment
+    const pendingRes = await reconcileVerifiedPaystackTransaction({
+      adminSupabase: db.adminClient,
+      transaction: { ...baseTx, reference: 'OSA_SUB_1733550000_pend01', status: 'pending' },
+      expectedUserId: VALID_UUID_1,
+      mode: 'test',
+    });
+    expect('error' in pendingRes).toBe(false);
+    if (!('error' in pendingRes)) {
+      expect(pendingRes.verified).toBe(false);
+      expect(pendingRes.paymentStatus).toBe('pending');
+      expect(pendingRes.activated).toBe(false);
+    }
+    expect(db.subscriptions.length).toBe(0);
+
+    // Failed payment
+    const failedRes = await reconcileVerifiedPaystackTransaction({
+      adminSupabase: db.adminClient,
+      transaction: { ...baseTx, reference: 'OSA_SUB_1733550000_fail01', status: 'failed' },
+      expectedUserId: VALID_UUID_1,
+      mode: 'test',
+    });
+    expect('error' in failedRes).toBe(false);
+    if (!('error' in failedRes)) {
+      expect(failedRes.verified).toBe(false);
+      expect(failedRes.paymentStatus).toBe('failed');
+      expect(failedRes.activated).toBe(false);
+    }
+    expect(db.subscriptions.length).toBe(0);
+
+    // Cancelled / abandoned payment
+    const cancelledRes = await reconcileVerifiedPaystackTransaction({
+      adminSupabase: db.adminClient,
+      transaction: { ...baseTx, reference: 'OSA_SUB_1733550000_canc01', status: 'abandoned' },
+      expectedUserId: VALID_UUID_1,
+      mode: 'test',
+    });
+    expect('error' in cancelledRes).toBe(false);
+    if (!('error' in cancelledRes)) {
+      expect(cancelledRes.verified).toBe(false);
+      expect(cancelledRes.paymentStatus).toBe('cancelled');
+      expect(cancelledRes.activated).toBe(false);
+    }
+    expect(db.subscriptions.length).toBe(0);
+  });
+
+  it('preserves Paystack transaction reference across login redirects and renders full status handling', async () => {
+    const {
+      buildPaystackVerificationPath,
+      isValidPaystackReferenceFormat,
+    } = await import('../src/services/payments');
+
+    expect(buildPaystackVerificationPath('OSA_SUB_123456')).toBe('/pricing?reference=OSA_SUB_123456');
+    expect(isValidPaystackReferenceFormat('OSA_SUB_123456')).toBe(true);
+    expect(isValidPaystackReferenceFormat('bad')).toBe(false);
+    expect(isValidPaystackReferenceFormat('../evil')).toBe(false);
+
+    const marketingCode = readProjectFile('src/pages/MarketingPages.tsx');
+    const authPagesCode = readProjectFile('src/pages/AuthPages.tsx');
+
+    // PricingPage preserves ?reference= in login redirect & sessionStorage
+    expect(marketingCode).toContain('savePendingPaystackPayment');
+    expect(marketingCode).toContain('buildPaystackVerificationPath(verifyState.reference)');
+    expect(marketingCode).toContain("verifyState.status === 'auth_required'");
+    expect(marketingCode).toContain("verifyState.status === 'pending'");
+    expect(marketingCode).toContain("verifyState.status === 'cancelled'");
+    expect(marketingCode).toContain("verifyState.status === 'not_found'");
+
+    // LoginPage reads ?redirect= query param AND pending payment reference
+    expect(authPagesCode).toContain("searchParams.get('redirect')");
+    expect(authPagesCode).toContain('getPendingPaystackPayment()');
+    expect(authPagesCode).toContain('resolvePostAuthRedirectPath(');
   });
 });
 

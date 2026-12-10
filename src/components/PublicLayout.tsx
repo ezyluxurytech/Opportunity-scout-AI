@@ -25,8 +25,6 @@ export const PublicLayout: React.FC<PublicLayoutProps> = ({
       ? ROUTES.admin
       : currentRole === 'investor'
       ? ROUTES.investor
-      : currentRole === 'scout'
-      ? ROUTES.scout
       : ROUTES.owner;
 
   const navLinks = [
@@ -54,7 +52,7 @@ export const PublicLayout: React.FC<PublicLayoutProps> = ({
           </div>
         ) : (
           <div className="max-w-7xl mx-auto px-6 md:px-8 py-4 flex items-center justify-between gap-8">
-            {/* Zone 1: Consistent OpportunityScout AI Logo */}
+            {/* Zone 1: Consistent OpportunityScout Logo */}
             <Link to={ROUTES.home} className="focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-light-primary rounded">
               <BrandLogo variant="light" size="md" />
             </Link>
@@ -177,7 +175,7 @@ export const PublicLayout: React.FC<PublicLayoutProps> = ({
           </div>
 
           <div className="pt-6 border-t border-white/10 flex flex-wrap items-center justify-between gap-4 text-body-sm text-sidebar-muted">
-            <span>© {new Date().getFullYear()} OpportunityScout AI. All rights reserved.</span>
+            <span>© {new Date().getFullYear()} OpportunityScout. All rights reserved.</span>
             <div className="flex items-center gap-5">
               <Link to={ROUTES.shared} className="hover:text-cream transition-colors">
                 Privacy Policy

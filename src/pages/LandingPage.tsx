@@ -7,14 +7,14 @@ import {
   Users,
   UserPlus,
   Compass,
-  BrainCircuit,
+  ClipboardCheck,
   Handshake,
   HelpCircle,
   ShieldCheck,
   FileSearch,
 } from 'lucide-react';
 import { IMAGES } from '../data/seed';
-import { ROUTES } from '../lib/constants';
+import { BRAND, ROUTES } from '../lib/constants';
 import { Button } from '../components/ui/button';
 import { SafeImage } from '../components/SafeImage';
 
@@ -64,9 +64,9 @@ export const LandingPage: React.FC = () => {
     },
     {
       step: '03',
-      icon: BrainCircuit,
-      title: 'Explore AI Insights',
-      desc: 'Review structured AI summaries, category suggestions, missing-information checks, and review questions.',
+      icon: ClipboardCheck,
+      title: 'Evaluate Opportunities',
+      desc: 'Review executive summaries, sector alignment, missing-information checks, and due-diligence questions.',
     },
     {
       step: '04',
@@ -82,14 +82,14 @@ export const LandingPage: React.FC = () => {
       <section className="max-w-7xl w-full mx-auto px-6 md:px-8 pt-12 pb-16 md:pt-16 md:pb-20">
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-10 lg:gap-12 items-stretch">
           <div className="lg:col-span-6 flex flex-col justify-center gap-6">
-            <p className="font-body text-label-md text-light-primary dark:text-dark-primary tracking-wide">
-              Intelligent Opportunity Discovery &amp; Evaluation
+            <p className="font-body text-label-md uppercase tracking-widest text-light-primary dark:text-dark-primary font-semibold">
+              {BRAND.name} · {BRAND.category}
             </p>
             <h1 className="font-headline text-display-lg text-charcoal dark:text-dark-on-surface text-balance">
-              Where Great Ideas Meet the Right Investors.
+              {BRAND.tagline}
             </h1>
             <p className="font-body text-body-lg text-light-on-surface-variant dark:text-dark-on-surface-variant max-w-xl text-pretty">
-              Discover promising businesses, showcase innovative ideas and connect with investors through an intelligent platform.
+              {BRAND.description}
             </p>
             <div className="flex flex-wrap items-center gap-4 pt-2">
               <Link to={ROUTES.register}>
@@ -111,7 +111,7 @@ export const LandingPage: React.FC = () => {
               <SafeImage
                 src={IMAGES.aboutFounder}
                 alt="Entrepreneurs and investors collaborating in a warm sunlit boardroom"
-                fallbackTitle="OpportunityScout AI"
+                fallbackTitle="OpportunityScout"
                 className="w-full h-full object-cover"
               />
               <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-charcoal/85 via-charcoal/45 to-transparent p-6 text-cream">
@@ -224,7 +224,7 @@ export const LandingPage: React.FC = () => {
         </div>
       </section>
 
-      {/* 4. AI Analysis Preview Section */}
+      {/* 4. Structured Evaluation Preview Section */}
       <section className="max-w-7xl w-full mx-auto px-6 md:px-8 pb-16">
         <div className="rounded-lg overflow-hidden border border-light-outline-variant dark:border-dark-outline-variant bg-light-surface-container-lowest dark:bg-dark-surface-container shadow-sm">
           {/* Dark Charcoal Banner */}
@@ -234,7 +234,7 @@ export const LandingPage: React.FC = () => {
                 Illustrative Evaluation Preview
               </span>
               <h2 className="font-headline text-headline-md text-cream">
-                AI-Assisted Opportunity Analysis
+                Structured Opportunity Evaluation
               </h2>
             </div>
             <Link to={ROUTES.discover}>
@@ -314,7 +314,7 @@ export const LandingPage: React.FC = () => {
                     For Investors &amp; Organizations
                   </h3>
                   <p className="font-body text-body-md text-light-on-surface-variant dark:text-dark-on-surface-variant">
-                    Filter businesses, ideas, and executive talent by sector and geography, review AI-structured briefs, bookmark promising profiles, and initiate direct introductions.
+                    Filter businesses, ideas, and executive talent by sector and geography, review structured opportunity briefs, bookmark promising profiles, and initiate direct introductions.
                   </p>
                 </div>
               </div>
@@ -340,7 +340,7 @@ export const LandingPage: React.FC = () => {
                     For Opportunity Owners
                   </h3>
                   <p className="font-body text-body-md text-light-on-surface-variant dark:text-dark-on-surface-variant">
-                    Present your business, concept, or specialized talent clearly, receive AI readiness feedback to close information gaps, and control who accesses confidential files.
+                    Present your business, concept, or specialized talent clearly, receive structured readiness feedback to close information gaps, and control who accesses confidential files.
                   </p>
                 </div>
               </div>
@@ -368,7 +368,7 @@ export const LandingPage: React.FC = () => {
               Making Promising Opportunities Easier to Discover and Evaluate.
             </h2>
             <p className="font-body text-body-md text-light-on-surface-variant dark:text-dark-on-surface-variant max-w-2xl">
-              OpportunityScout AI bridges entrepreneurs, innovators, talented individuals, and aligned investors through structured presentation, privacy-aware workflows, and transparent AI evaluation tools.
+              OpportunityScout bridges entrepreneurs, innovators, talented individuals, and aligned investors through structured presentation, privacy-aware workflows, and transparent evaluation tools.
             </p>
           </div>
           <div className="lg:col-span-4 flex lg:justify-end">
@@ -389,7 +389,7 @@ export const LandingPage: React.FC = () => {
               Ready to Explore or Present an Opportunity?
             </h2>
             <p className="font-body text-body-md text-sidebar-muted">
-              Create your Investor or Opportunity Owner profile to prepare for curated deal discovery and AI insights.
+              Create your Investor or Opportunity Owner profile on OpportunityScout to discover curated deals and connect with aligned partners.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-3 shrink-0">

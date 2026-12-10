@@ -1,10 +1,17 @@
-import React, { useState } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
-import { LogOut, Menu, X } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import { Link, useLocation, useNavigate } from 'react-router-dom';
+import { LogOut, Menu, ShieldAlert, X } from 'lucide-react';
 import { AccountRole } from '../types';
 import { ROUTES } from '../lib/constants';
 import { isLiveSupabaseEnabled } from '../lib/supabase/client';
 import { BrandLogo } from './BrandLogo';
+import type { AccessDeniedNavigationState } from './ProtectedRoute';
+
+function formatRoleDisplayName(role: AccountRole): string {
+  if (role === 'admin') return 'Administrator';
+  if (role === 'investor') return 'Investor';
+  return 'Opportunity Owner';
+}
 
 export interface SidebarNavItem {
   id: string;
@@ -36,6 +43,17 @@ export const DashboardSidebar: React.FC<DashboardSidebarProps> = ({
 }) => {
   const [mobileOpen, setMobileOpen] = useState(false);
   const navigate = useNavigate();
+  const location = useLocation();
+  const navState = (location.state as AccessDeniedNavigationState | null) ?? null;
+  const [deniedNotice, setDeniedNotice] = useState<AccessDeniedNavigationState['accessDenied'] | null>(
+    navState?.accessDenied ?? null
+  );
+
+  useEffect(() => {
+    if (navState?.accessDenied) {
+      setDeniedNotice(navState.accessDenied);
+    }
+  }, [navState?.accessDenied]);
 
   const handleRoleSwitch = (nextRole: AccountRole) => {
     onSwitchRole(nextRole);
@@ -44,8 +62,6 @@ export const DashboardSidebar: React.FC<DashboardSidebarProps> = ({
         ? ROUTES.admin
         : nextRole === 'investor'
         ? ROUTES.investor
-        : nextRole === 'scout'
-        ? ROUTES.scout
         : ROUTES.owner;
     navigate(target);
     setMobileOpen(false);
@@ -121,7 +137,6 @@ export const DashboardSidebar: React.FC<DashboardSidebarProps> = ({
             >
               <option value="owner">Opportunity Owner</option>
               <option value="investor">Investor</option>
-              <option value="scout">Opportunity Scout</option>
               <option value="admin">Administrator</option>
             </select>
           </label>
@@ -185,7 +200,39 @@ export const DashboardSidebar: React.FC<DashboardSidebarProps> = ({
           </Link>
         </div>
 
-        <main className="flex-1 p-6 md:p-8 flex flex-col gap-8">{children}</main>
+        <main className="flex-1 p-6 md:p-8 flex flex-col gap-8">
+          {deniedNotice && (
+            <div
+              role="alert"
+              className="rounded-md bg-light-error-container border border-light-error/40 px-4 py-3.5 text-body-sm text-light-on-error-container flex items-start justify-between gap-3"
+            >
+              <div className="flex items-start gap-2.5">
+                <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+                <span>
+                  Access restricted: Your{' '}
+                  <strong className="font-semibold">
+                    {formatRoleDisplayName(deniedNotice.currentRole)}
+                  </strong>{' '}
+                  account does not have permission to open{' '}
+                  <strong className="font-mono">{deniedNotice.attemptedPath}</strong>. You have been
+                  redirected to your assigned workspace.
+                </span>
+              </div>
+              <button
+                type="button"
+                aria-label="Dismiss access notice"
+                onClick={() => {
+                  setDeniedNotice(null);
+                  navigate(location.pathname, { replace: true, state: null });
+                }}
+                className="p-1 rounded hover:bg-black/5 cursor-pointer shrink-0"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          )}
+          {children}
+        </main>
       </div>
     </div>
   );

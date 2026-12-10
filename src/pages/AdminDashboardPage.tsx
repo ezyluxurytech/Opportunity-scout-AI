@@ -45,7 +45,6 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
     { id: 'opportunities', label: 'Opportunity Management', icon: 'business_center' },
     { id: 'review-queue', label: 'Review Queue', icon: 'rate_review', badge: pendingQueue.length },
     { id: 'moderation', label: 'Moderation', icon: 'shield' },
-    { id: 'scouts', label: 'Scout Management', icon: 'manage_accounts' },
     { id: 'analytics', label: 'Reports & Analytics', icon: 'bar_chart' },
     { id: 'settings', label: 'Platform Settings', icon: 'settings' },
     { id: 'profile', label: 'Admin Profile', icon: 'admin_panel_settings' },
@@ -286,15 +285,13 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
         </section>
       )}
 
-      {(activeNav === 'opportunities' || activeNav === 'moderation' || activeNav === 'scouts' || activeNav === 'analytics') && (
+      {(activeNav === 'opportunities' || activeNav === 'moderation' || activeNav === 'analytics') && (
         <section className="flex flex-col gap-5">
           <h1 className="font-headline text-headline-lg">
             {activeNav === 'opportunities'
               ? 'Opportunity Management'
               : activeNav === 'moderation'
               ? 'Moderation & Compliance'
-              : activeNav === 'scouts'
-              ? 'Regional Scout Network'
               : 'Reports & Analytics'}
           </h1>
           <div className="overflow-x-auto bg-light-surface-container-lowest dark:bg-dark-surface-container border border-light-outline-variant rounded-md">

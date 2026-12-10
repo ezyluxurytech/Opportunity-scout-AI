@@ -43,7 +43,7 @@ export async function requestOpportunityAnalysis(opportunity: Opportunity): Prom
 
   const data = await response.json();
   if (!response.ok) {
-    throw new Error(data.error || 'Unable to generate AI analysis.');
+    throw new Error(data.error || 'Unable to generate opportunity evaluation.');
   }
 
   return {
@@ -74,7 +74,7 @@ export async function requestInvestorMatchRationale(params: {
 
   const data = await response.json();
   if (!response.ok) {
-    throw new Error(data.error || 'Unable to refresh AI recommendations.');
+    throw new Error(data.error || 'Unable to refresh matched recommendations.');
   }
 
   return {

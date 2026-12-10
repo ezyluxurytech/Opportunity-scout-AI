@@ -79,7 +79,7 @@ export const OwnerDashboardPage: React.FC<OwnerDashboardPageProps> = ({
     { id: 'profile', label: 'My Profile', icon: 'person' },
     { id: 'opportunities', label: 'My Opportunities', icon: 'business_center' },
     { id: 'submit', label: 'Submit Opportunity', icon: 'add_circle' },
-    { id: 'ai-analysis', label: 'AI Analysis', icon: 'psychology' },
+    { id: 'ai-analysis', label: 'Opportunity Review', icon: 'fact_check' },
     { id: 'interest', label: 'Investor Interest', icon: 'star', badge: pendingInterestCount },
     { id: 'connections', label: 'Connections', icon: 'handshake' },
     { id: 'messages', label: 'Messages', icon: 'chat' },
@@ -142,7 +142,7 @@ export const OwnerDashboardPage: React.FC<OwnerDashboardPageProps> = ({
       ownerName: `${user.name} · ${user.organization}`,
       ownerLocation: user.location,
       ownerAvatar: user.avatarUrl || IMAGES.ownerPortrait,
-      ownerBio: 'Opportunity Owner profile on OpportunityScout AI.',
+      ownerBio: 'Opportunity Owner profile on OpportunityScout.',
       ownerPrivacyMode: 'protected',
       fundingTarget: formTarget.trim() || 'Undisclosed',
       metrics: [
@@ -150,7 +150,7 @@ export const OwnerDashboardPage: React.FC<OwnerDashboardPageProps> = ({
         { label: 'Stage', value: formStage.trim() || 'Early Stage' },
       ],
       milestones: [
-        { title: 'Initial Submission & AI Review Queued', status: 'In Progress', date: 'Today' },
+        { title: 'Initial Submission & Review Queued', status: 'In Progress', date: 'Today' },
       ],
       documents: liveSupabase
         ? []
@@ -166,7 +166,7 @@ export const OwnerDashboardPage: React.FC<OwnerDashboardPageProps> = ({
             },
           ],
       aiAnalysis: {
-        summary: `Newly submitted ${formSector} venture in ${formLocation} queued for AI due diligence evaluation.`,
+        summary: `Newly submitted ${formSector} venture in ${formLocation} queued for due-diligence evaluation.`,
         suggestedCategory: formSector,
         missingInformation: ['Audited historical revenue statements', 'Customer acquisition unit economics'],
         reviewQuestions: ['What is the primary capital allocation for the next 18 months?', 'Who are the pilot enterprise partners?'],
@@ -269,7 +269,7 @@ export const OwnerDashboardPage: React.FC<OwnerDashboardPageProps> = ({
               <div className="flex flex-col divide-y divide-light-outline-variant dark:divide-dark-outline-variant">
                 {ownerOpps.length === 0 && interestRequests.length === 0 ? (
                   <p className="py-4 font-body text-body-md text-light-on-surface-variant">
-                    Submit your first opportunity to start receiving AI evaluations and verified investor interest.
+                    Submit your first opportunity to start receiving structured evaluations and verified investor interest.
                   </p>
                 ) : (
                   <>
@@ -385,7 +385,7 @@ export const OwnerDashboardPage: React.FC<OwnerDashboardPageProps> = ({
                       onClick={() => navigate(`${ROUTES.aiAnalysis}?opportunity=${opp.id}`)}
                       className="flex-1 py-2 px-4 rounded bg-light-primary text-light-on-primary text-label-lg cursor-pointer"
                     >
-                      AI Analysis
+                      Evaluation
                     </button>
                   </div>
                 </article>

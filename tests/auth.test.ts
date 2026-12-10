@@ -3,19 +3,22 @@ import fs from 'fs';
 import path from 'path';
 import {
   buildOpportunityDocumentStoragePath,
+  getDashboardPathForRole,
   isEmailNotConfirmedError,
   isEmailRateLimitError,
+  isPathAuthorizedForRole,
   normalizeAuthErrorMessage,
   OPPORTUNITY_DOCUMENT_ACCEPT_ATTRIBUTE,
   OPPORTUNITY_DOCUMENT_ALLOWED_MIME_TYPES,
   OPPORTUNITY_DOCUMENT_MAX_BYTES,
   parseOAuthCallbackParams,
+  resolvePostAuthRedirectPath,
   sanitizePostAuthRedirectPath,
   sanitizeStorageFileName,
   uploadOpportunityDocument,
 } from '../src/services/supabaseData';
 import { registerSchema, resetPasswordSchema } from '../src/lib/validation';
-import { ROUTES } from '../src/lib/constants';
+import { BRAND, ROUTES } from '../src/lib/constants';
 import { createApiApp } from '../server/app';
 
 const ROOT = process.cwd();
@@ -735,7 +738,7 @@ describe('Server-Side Self-Registration, Auth Hydration & Vite Middleware HMR Sa
     expect(initCalls.length).toBeGreaterThanOrEqual(7);
   });
 
-  it('validates POST /api/auth/register inputs, blocks admin/scout escalation, and supports email-confirmation fallback', async () => {
+  it('validates POST /api/auth/register inputs, permits investor and owner only, blocks admin and scout self-registration, and supports email-confirmation fallback', async () => {
     const app = createApiApp();
     const server = app.listen(0);
     const addr = server.address();
@@ -744,8 +747,8 @@ describe('Server-Side Self-Registration, Auth Hydration & Vite Middleware HMR Sa
     const prevRequireConfirm = process.env.AUTH_REQUIRE_EMAIL_CONFIRMATION;
 
     try {
-      // 1. Rejects privileged role escalation attempts ('admin' and 'scout')
-      for (const badRole of ['admin', 'scout']) {
+      // 1. Rejects privileged admin, scout, and arbitrary role escalation attempts
+      for (const badRole of ['admin', 'scout', 'superadmin', 'moderator']) {
         const res = await fetch(`${baseUrl}/api/auth/register`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -776,26 +779,36 @@ describe('Server-Side Self-Registration, Auth Hydration & Vite Middleware HMR Sa
       });
       expect(weakRes.status).toBe(400);
 
-      // 3. Respects AUTH_REQUIRE_EMAIL_CONFIRMATION=true by instructing client fallback
+      // 3. Accepts investor and owner self-registration cleanly
       process.env.AUTH_REQUIRE_EMAIL_CONFIRMATION = 'true';
-      const fallbackRes = await fetch(`${baseUrl}/api/auth/register`, {
+      for (const validRole of ['investor', 'owner'] as const) {
+        const fallbackRes = await fetch(`${baseUrl}/api/auth/register`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            fullName: 'Adaeze Okonkwo',
+            email: `${validRole}@example.com`,
+            password: 'Password1',
+            accountType: validRole,
+            agreedToTerms: true,
+          }),
+        });
+        expect(fallbackRes.status).toBe(200);
+        const fallbackBody = (await fallbackRes.json()) as {
+          autoConfirmed?: boolean;
+          fallbackToClientSignup?: boolean;
+        };
+        expect(fallbackBody.autoConfirmed).toBe(false);
+        expect(fallbackBody.fallbackToClientSignup).toBe(true);
+      }
+
+      // 4. POST /api/auth/complete-onboarding requires authentication
+      const unauthOnboardRes = await fetch(`${baseUrl}/api/auth/complete-onboarding`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          fullName: 'Adaeze Okonkwo',
-          email: 'adaeze@example.com',
-          password: 'Password1',
-          accountType: 'owner',
-          agreedToTerms: true,
-        }),
+        body: JSON.stringify({ targetRole: 'owner' }),
       });
-      expect(fallbackRes.status).toBe(200);
-      const fallbackBody = (await fallbackRes.json()) as {
-        autoConfirmed?: boolean;
-        fallbackToClientSignup?: boolean;
-      };
-      expect(fallbackBody.autoConfirmed).toBe(false);
-      expect(fallbackBody.fallbackToClientSignup).toBe(true);
+      expect(unauthOnboardRes.status).toBe(401);
     } finally {
       if (prevRequireConfirm === undefined) {
         delete process.env.AUTH_REQUIRE_EMAIL_CONFIRMATION;
@@ -806,5 +819,183 @@ describe('Server-Side Self-Registration, Auth Hydration & Vite Middleware HMR Sa
     }
   });
 });
+
+// ============================================================================
+// 8. ROLE-BASED REGISTRATION, OAUTH INTENT, ROUTING & ADMIN PRESERVATION TESTS
+// ============================================================================
+describe('Role-Based Registration, OAuth Onboarding, Routing & Admin Preservation', () => {
+  it('allows investor and owner only in registerSchema while blocking admin and scout', () => {
+    for (const validRole of ['investor', 'owner'] as const) {
+      const parsed = registerSchema.safeParse({
+        fullName: 'Chidi Nwosu',
+        email: `${validRole}@example.com`,
+        password: 'Password1',
+        confirmPassword: 'Password1',
+        accountType: validRole,
+        agreedToTerms: true,
+      });
+      expect(parsed.success).toBe(true);
+    }
+
+    for (const blockedRole of ['admin', 'scout']) {
+      const blockedParsed = registerSchema.safeParse({
+        fullName: 'Chidi Nwosu',
+        email: `${blockedRole}@example.com`,
+        password: 'Password1',
+        confirmPassword: 'Password1',
+        accountType: blockedRole,
+        agreedToTerms: true,
+      });
+      expect(blockedParsed.success).toBe(false);
+    }
+  });
+
+  it('maps Investor, Owner, and Admin to canonical dashboards and blocks cross-role redirect carryover', () => {
+    expect(getDashboardPathForRole('investor')).toBe('/investor');
+    expect(getDashboardPathForRole('owner')).toBe('/owner');
+    expect(getDashboardPathForRole('admin')).toBe('/admin');
+
+    // Cross-role unauthorized path attempts are blocked and fall back to the user's own dashboard
+    expect(isPathAuthorizedForRole('investor', '/owner')).toBe(false);
+    expect(isPathAuthorizedForRole('investor', '/admin')).toBe(false);
+    expect(resolvePostAuthRedirectPath('investor', '/owner')).toBe('/investor');
+    expect(resolvePostAuthRedirectPath('investor', '/admin')).toBe('/investor');
+
+    expect(isPathAuthorizedForRole('owner', '/investor')).toBe(false);
+    expect(isPathAuthorizedForRole('owner', '/admin')).toBe(false);
+    expect(resolvePostAuthRedirectPath('owner', '/investor')).toBe('/owner');
+    expect(resolvePostAuthRedirectPath('owner', '/admin')).toBe('/owner');
+
+    // Admin has access to /admin and workspace oversight routes
+    expect(isPathAuthorizedForRole('admin', '/admin')).toBe(true);
+    expect(resolvePostAuthRedirectPath('admin', '/admin')).toBe('/admin');
+    expect(resolvePostAuthRedirectPath('admin', null)).toBe('/admin');
+
+    // Public/payment return paths remain authorized for all signed-in roles
+    expect(resolvePostAuthRedirectPath('investor', '/pricing?reference=OSA_SUB_123456')).toBe(
+      '/pricing?reference=OSA_SUB_123456'
+    );
+    expect(resolvePostAuthRedirectPath('owner', '/pricing?reference=OSA_SUB_123456')).toBe(
+      '/pricing?reference=OSA_SUB_123456'
+    );
+
+    // Open redirect payloads still fall back to canonical dashboard
+    expect(resolvePostAuthRedirectPath('owner', '//evil.example.com/phish')).toBe('/owner');
+    expect(resolvePostAuthRedirectPath('investor', 'https://evil.example.com')).toBe('/investor');
+  });
+
+  it('extracts valid OAuth intent_role (investor/owner) and next params while rejecting scout and admin', () => {
+    const ownerCallback = parseOAuthCallbackParams(
+      '?code=pkce123&intent_role=owner&next=%2Fpricing%3Freference%3DOSA_SUB_999',
+      ''
+    );
+    expect(ownerCallback.intentRole).toBe('owner');
+    expect(ownerCallback.nextPath).toBe('/pricing?reference=OSA_SUB_999');
+
+    const investorCallback = parseOAuthCallbackParams('?code=pkce456&intent_role=investor', '');
+    expect(investorCallback.intentRole).toBe('investor');
+
+    const scoutTamper = parseOAuthCallbackParams('?code=pkce457&intent_role=scout', '');
+    expect(scoutTamper.intentRole).toBeNull();
+
+    const adminTamper = parseOAuthCallbackParams(
+      '?code=pkce789&intent_role=admin&next=//evil.example.com',
+      ''
+    );
+    expect(adminTamper.intentRole).toBeNull();
+    expect(adminTamper.nextPath).toBeNull();
+  });
+
+  it('protects dashboards with non-silent access notices, isolates auth hydration, and exposes only Investor & Owner self-registration', () => {
+    const protectedRoute = readProjectFile('src/components/ProtectedRoute.tsx');
+    const sidebar = readProjectFile('src/components/DashboardSidebar.tsx');
+    const appCode = readProjectFile('src/App.tsx');
+    const authPages = readProjectFile('src/pages/AuthPages.tsx');
+
+    // Unauthenticated redirect preserves full path + query string
+    expect(protectedRoute).toContain('const fullPath = `${location.pathname}${location.search}`;');
+    expect(protectedRoute).toContain('?redirect=${encodeURIComponent(fullPath)}');
+    // Unauthorized role redirect passes explicit accessDenied state (not silent)
+    expect(protectedRoute).toContain('accessDenied:');
+    expect(sidebar).toContain('Access restricted:');
+
+    // App.tsx defers auth state refresh on /auth/callback and isolates secondary data errors
+    expect(appCode).toContain('window.location.pathname === ROUTES.authCallback');
+    expect(appCode).toContain('Supabase workspace data sync error:');
+
+    // RegisterPage includes Investor and Opportunity Owner cards ONLY (no Scout registration)
+    expect(authPages).toContain("handleSelectAccountType('investor')");
+    expect(authPages).toContain("handleSelectAccountType('owner')");
+    expect(authPages).not.toContain("handleSelectAccountType('scout')");
+  });
+
+  it('confirms Migration 0005 is removed and existing migrations 0001-0004 already enforce payment webhook uniqueness and investor/owner onboarding', () => {
+    const migration0005Path = path.join(
+      ROOT,
+      'supabase/migrations/0005_scout_onboarding_and_idempotent_payments.sql'
+    );
+    expect(fs.existsSync(migration0005Path)).toBe(false);
+
+    // Migration 0001 already enforces UNIQUE on both provider_reference and webhook_event_id
+    const sql0001 = stripSqlComments(readProjectFile('supabase/migrations/0001_initial_schema.sql'));
+    expect(sql0001).toContain('provider_reference TEXT NOT NULL UNIQUE');
+    expect(sql0001).toContain('webhook_event_id TEXT UNIQUE');
+
+    // Backend paystack reconciler handles concurrent 23505 unique-constraint conflicts idempotently
+    const paystackBackend = readProjectFile('server/paystack.ts');
+    expect(paystackBackend).toContain("upsertErr?.code === '23505'");
+  });
+
+  it('enforces consistent OpportunityScout branding, tagline, and marketplace description with zero OpportunityScout AI remnants', async () => {
+    expect(BRAND.name).toBe('OpportunityScout');
+    expect(BRAND.tagline).toBe('Where Great Ideas Meet the Right Investors.');
+    expect(BRAND.description).toBe(
+      'OpportunityScout is a digital investment marketplace that connects investors with promising business opportunities, enabling opportunity owners to showcase their ventures and connect with potential investors.'
+    );
+
+    const html = readProjectFile('index.html');
+    expect(html).toContain('<title>OpportunityScout — Where Great Ideas Meet the Right Investors.</title>');
+    expect(html).toContain(BRAND.description);
+
+    const checkedFiles = [
+      'index.html',
+      'src/components/BrandLogo.tsx',
+      'src/components/PublicLayout.tsx',
+      'src/pages/LandingPage.tsx',
+      'src/pages/MarketingPages.tsx',
+      'src/pages/AuthPages.tsx',
+      'src/pages/OpportunityDetailsPage.tsx',
+      'src/pages/OwnerDashboardPage.tsx',
+      'src/pages/InvestorDashboardPage.tsx',
+      'src/pages/AdminDashboardPage.tsx',
+      'src/pages/SharedScreensPage.tsx',
+      'src/pages/AIAnalysisWorkspacePage.tsx',
+      'src/App.tsx',
+      'server/app.ts',
+      'server/openai.ts',
+      'server/paystack.ts',
+      'server.ts',
+      '.env.example',
+    ];
+    for (const file of checkedFiles) {
+      const contents = readProjectFile(file);
+      expect(contents).not.toMatch(/Opportunity\s*Scout\s+AI/i);
+    }
+
+    const app = createApiApp();
+    const server = app.listen(0);
+    const addr = server.address();
+    const port = typeof addr === 'object' && addr ? addr.port : 0;
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/api/health`);
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as { status?: string; service?: string };
+      expect(body).toEqual({ status: 'ok', service: 'OpportunityScout' });
+    } finally {
+      server.close();
+    }
+  });
+});
+
 
 

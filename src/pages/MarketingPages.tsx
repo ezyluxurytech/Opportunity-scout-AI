@@ -1,31 +1,43 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import {
   AlertCircle,
-  BrainCircuit,
   CheckCircle2,
+  ClipboardCheck,
+  Clock,
   Compass,
   CreditCard,
   Handshake,
   Loader2,
+  Lock,
+  RefreshCw,
   UserPlus,
+  XCircle,
 } from 'lucide-react';
 import { IMAGES } from '../data/seed';
-import { ROUTES } from '../lib/constants';
+import { BRAND, ROUTES } from '../lib/constants';
 import { AccountRole, UserProfile } from '../types';
 import { Button } from '../components/ui/button';
 import { SafeImage } from '../components/SafeImage';
 import { isLiveSupabaseEnabled } from '../lib/supabase/client';
 import {
+  buildPaystackVerificationPath,
+  clearPendingPaystackPayment,
   fetchPaystackCatalog,
   fetchPaystackGatewayStatus,
   formatPaystackAmount,
+  getPendingPaystackPayment,
   initializePaystackCheckout,
   PaystackCatalogItem,
   PaystackCatalogItemId,
   PaystackGatewayStatus,
+  PaystackVerificationError,
+  PaystackVerificationResult,
+  PaystackVerificationState,
+  savePendingPaystackPayment,
   verifyPaystackPayment,
 } from '../services/payments';
+import { getDashboardPathForRole } from '../services/supabaseData';
 
 export const HowItWorksPage: React.FC = () => {
   const steps = [
@@ -40,9 +52,9 @@ export const HowItWorksPage: React.FC = () => {
       desc: 'Present your business, idea, or talent clearly—or filter opportunities across categories and sectors.',
     },
     {
-      icon: BrainCircuit,
-      title: '3. Explore AI Insights',
-      desc: 'Review structured AI summaries, category alignment, missing-information checks, and review questions.',
+      icon: ClipboardCheck,
+      title: '3. Evaluate Opportunities',
+      desc: 'Review structured summaries, category alignment, missing-information checks, and due-diligence questions.',
     },
     {
       icon: Handshake,
@@ -106,13 +118,13 @@ export const AboutPage: React.FC = () => {
       <section className="max-w-6xl w-full bg-light-surface-container-lowest dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant rounded-lg overflow-hidden shadow-xs grid grid-cols-1 lg:grid-cols-12 items-stretch">
         <div className="lg:col-span-6 p-8 md:p-12 flex flex-col justify-center gap-6">
           <h1 className="font-headline text-headline-lg text-charcoal dark:text-dark-on-surface text-balance">
-            About OpportunityScout AI
+            About OpportunityScout
           </h1>
           <p className="font-body text-body-lg text-charcoal dark:text-dark-on-surface max-w-prose">
-            Our mission is to make opportunities easier to discover and evaluate.
+            {BRAND.tagline}
           </p>
           <p className="font-body text-body-md text-light-on-surface-variant dark:text-dark-on-surface-variant max-w-prose">
-            OpportunityScout AI connects entrepreneurs, business owners, innovators, and skilled individuals seeking capital or strategic backing with investors and organizations looking for well-structured opportunities.
+            {BRAND.description}
           </p>
           <div className="pt-2 flex flex-wrap gap-3">
             <Link to={ROUTES.howItWorks}>
@@ -130,8 +142,8 @@ export const AboutPage: React.FC = () => {
         <div className="lg:col-span-6">
           <SafeImage
             src={IMAGES.aboutFounder}
-            alt="OpportunityScout AI leadership collaborating in a modern glass office"
-            fallbackTitle="OpportunityScout AI"
+            alt="OpportunityScout leadership collaborating in a modern glass office"
+            fallbackTitle="OpportunityScout"
             className="w-full h-full min-h-[360px] object-cover"
           />
         </div>
@@ -144,7 +156,7 @@ export const AboutPage: React.FC = () => {
             Platform Mission
           </h2>
           <p className="font-body text-body-md text-light-on-surface-variant dark:text-dark-on-surface-variant">
-            Lower the friction between high-potential builders and aligned capital by bringing clarity, structured documentation, and objective AI-assisted review to early discovery.
+            Lower the friction between high-potential builders and aligned capital by bringing clarity, structured documentation, and disciplined review to early discovery.
           </p>
         </article>
 
@@ -162,7 +174,7 @@ export const AboutPage: React.FC = () => {
             How We Connect the Ecosystem
           </h2>
           <p className="font-body text-body-md text-light-on-surface-variant dark:text-dark-on-surface-variant">
-            Opportunity Owners present businesses, ideas, or talent with privacy controls. Investors discover curated categories, inspect AI readiness insights, and initiate direct connections.
+            Opportunity Owners present businesses, ideas, or talent with privacy controls. Investors discover curated categories, inspect opportunity readiness briefs, and initiate direct connections.
           </p>
         </article>
       </section>
@@ -186,6 +198,21 @@ function mapPlanCodeToLabel(planCode: string | null | undefined): UserProfile['p
   return null;
 }
 
+type PricingVerifyUiState = {
+  status: 'idle' | 'verifying' | PaystackVerificationState;
+  message: string;
+  reference?: string;
+  result?: PaystackVerificationResult;
+};
+
+const TERMINAL_PAYMENT_STATES = new Set<PaystackVerificationState>([
+  'succeeded',
+  'failed',
+  'cancelled',
+  'invalid',
+  'not_found',
+]);
+
 export const PricingPage: React.FC<PricingPageProps> = ({
   currentPlan,
   currentRole,
@@ -200,14 +227,12 @@ export const PricingPage: React.FC<PricingPageProps> = ({
   const [gatewayStatus, setGatewayStatus] = useState<PaystackGatewayStatus | null>(null);
   const [checkoutLoadingId, setCheckoutLoadingId] = useState<PaystackCatalogItemId | null>(null);
   const [checkoutError, setCheckoutError] = useState<string | null>(null);
-  const [verifyState, setVerifyState] = useState<{
-    status: 'idle' | 'verifying' | 'success' | 'error';
-    message: string;
-    reference?: string;
-    purpose?: 'subscription' | 'premium_report';
-  }>({ status: 'idle', message: '' });
+  const [verifyState, setVerifyState] = useState<PricingVerifyUiState>({
+    status: 'idle',
+    message: '',
+  });
 
-  const verifiedRefOnce = useRef<string | null>(null);
+  const autoVerifiedRef = useRef<string | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -223,58 +248,108 @@ export const PricingPage: React.FC<PricingPageProps> = ({
     };
   }, []);
 
-  // Automatically verify Paystack payment when redirected back with ?reference=... or ?trxref=...
-  useEffect(() => {
-    const reference = (searchParams.get('reference') || searchParams.get('trxref') || '').trim();
-    if (!reference || authHydrating || verifiedRefOnce.current === reference) return;
+  const clearReferenceQueryParams = useCallback(() => {
+    const nextParams = new URLSearchParams(searchParams);
+    if (nextParams.has('reference') || nextParams.has('trxref')) {
+      nextParams.delete('reference');
+      nextParams.delete('trxref');
+      setSearchParams(nextParams, { replace: true });
+    }
+  }, [searchParams, setSearchParams]);
 
-    if (!isAuthenticated) {
+  const runVerification = useCallback(
+    async (reference: string) => {
+      const trimmedRef = reference.trim();
+      if (!trimmedRef) return;
+
       setVerifyState({
-        status: 'error',
-        reference,
-        message: 'Sign in to complete verification of your Paystack payment.',
+        status: 'verifying',
+        reference: trimmedRef,
+        message: 'Verifying your Paystack transaction with our server...',
+      });
+
+      try {
+        const res = await verifyPaystackPayment(trimmedRef);
+        const activatedPlan = mapPlanCodeToLabel(res.planCode);
+        if (res.verified && activatedPlan && onPlanVerified) {
+          onPlanVerified(activatedPlan);
+        }
+
+        setVerifyState({
+          status: res.paymentStatus,
+          reference: res.reference,
+          result: res,
+          message: res.message,
+        });
+
+        if (TERMINAL_PAYMENT_STATES.has(res.paymentStatus)) {
+          clearPendingPaystackPayment();
+          clearReferenceQueryParams();
+        }
+      } catch (err: unknown) {
+        if (err instanceof PaystackVerificationError) {
+          setVerifyState({
+            status: err.paymentStatus,
+            reference: trimmedRef,
+            message: err.message,
+          });
+          if (TERMINAL_PAYMENT_STATES.has(err.paymentStatus)) {
+            clearPendingPaystackPayment();
+            clearReferenceQueryParams();
+          }
+          return;
+        }
+
+        setVerifyState({
+          status: 'unavailable',
+          reference: trimmedRef,
+          message:
+            err instanceof Error
+              ? err.message
+              : 'Unable to verify Paystack payment right now. Please try again.',
+        });
+      }
+    },
+    [clearReferenceQueryParams, onPlanVerified]
+  );
+
+  // Preserve Paystack reference across login redirects and refreshes, and automatically verify
+  // once authentication hydration completes.
+  useEffect(() => {
+    const urlRef = (searchParams.get('reference') || searchParams.get('trxref') || '').trim();
+    const storedPending = getPendingPaystackPayment();
+    const activeReference = urlRef || storedPending?.reference || '';
+
+    if (!activeReference) return;
+
+    // Immediately persist any callback reference from the URL into sessionStorage
+    if (urlRef) {
+      savePendingPaystackPayment({ reference: urlRef });
+    }
+
+    if (authHydrating) {
+      setVerifyState({
+        status: 'verifying',
+        reference: activeReference,
+        message: 'Restoring your session before verifying your Paystack payment...',
       });
       return;
     }
 
-    verifiedRefOnce.current = reference;
-    setVerifyState({
-      status: 'verifying',
-      reference,
-      message: 'Verifying your Paystack payment with the server...',
-    });
-
-    void verifyPaystackPayment(reference)
-      .then((res) => {
-        const activatedPlan = mapPlanCodeToLabel(res.planCode);
-        if (activatedPlan && onPlanVerified) {
-          onPlanVerified(activatedPlan);
-        }
-        setVerifyState({
-          status: 'success',
-          reference: res.reference,
-          purpose: res.purpose,
-          message:
-            res.purpose === 'premium_report'
-              ? 'Payment verified! Your Premium Due-Diligence Report has been unlocked.'
-              : `Payment verified! Your ${activatedPlan || 'subscription'} plan is now active.`,
-        });
-        const nextParams = new URLSearchParams(searchParams);
-        nextParams.delete('reference');
-        nextParams.delete('trxref');
-        setSearchParams(nextParams, { replace: true });
-      })
-      .catch((err: unknown) => {
-        setVerifyState({
-          status: 'error',
-          reference,
-          message:
-            err instanceof Error
-              ? err.message
-              : 'Unable to verify Paystack payment. Please try again.',
-        });
+    if (!isAuthenticated) {
+      setVerifyState({
+        status: 'auth_required',
+        reference: activeReference,
+        message:
+          'Please sign in to complete server-side verification of your Paystack payment. Your transaction reference has been saved and will verify automatically once you sign in.',
       });
-  }, [searchParams, authHydrating, isAuthenticated, onPlanVerified, setSearchParams]);
+      return;
+    }
+
+    if (autoVerifiedRef.current === activeReference) return;
+    autoVerifiedRef.current = activeReference;
+    void runVerification(activeReference);
+  }, [searchParams, authHydrating, isAuthenticated, runVerification]);
 
   const premiumItem = catalog.find((i) => i.id === 'investor_premium');
   const enterpriseItem = catalog.find((i) => i.id === 'investor_enterprise');
@@ -294,14 +369,16 @@ export const PricingPage: React.FC<PricingPageProps> = ({
     if (!isLiveSupabaseEnabled()) {
       onSelectPlan(planLabel);
       setVerifyState({
-        status: 'success',
+        status: 'succeeded',
         message: `${planLabel} selected in preview mode. Connect Supabase & Paystack keys to process live test checkouts.`,
       });
       return;
     }
 
     if (!isAuthenticated) {
-      navigate(`${ROUTES.login}?redirect=${encodeURIComponent(ROUTES.pricing)}`);
+      navigate(`${ROUTES.login}?redirect=${encodeURIComponent(ROUTES.pricing)}`, {
+        state: { from: ROUTES.pricing, authRequired: true },
+      });
       return;
     }
 
@@ -317,6 +394,23 @@ export const PricingPage: React.FC<PricingPageProps> = ({
     }
   };
 
+  const dashboardRoute = currentRole ? getDashboardPathForRole(currentRole) : ROUTES.investor;
+  const preservedLoginPath = verifyState.reference
+    ? `${ROUTES.login}?redirect=${encodeURIComponent(
+        buildPaystackVerificationPath(verifyState.reference)
+      )}`
+    : `${ROUTES.login}?redirect=${encodeURIComponent(ROUTES.pricing)}`;
+
+  const isErrorTone =
+    verifyState.status === 'failed' ||
+    verifyState.status === 'cancelled' ||
+    verifyState.status === 'invalid' ||
+    verifyState.status === 'not_found' ||
+    verifyState.status === 'unavailable';
+
+  const isWarningTone =
+    verifyState.status === 'pending' || verifyState.status === 'auth_required';
+
   return (
     <main className="flex-1 flex items-center justify-center px-6 md:px-8 py-14">
       <section className="max-w-5xl w-full flex flex-col items-center gap-8">
@@ -329,42 +423,143 @@ export const PricingPage: React.FC<PricingPageProps> = ({
           </p>
         </div>
 
-        {/* Payment Verification Status Banner */}
+        {/* Payment Verification Result Card */}
         {verifyState.status !== 'idle' && (
           <div
-            role={verifyState.status === 'error' ? 'alert' : 'status'}
-            className={`w-full rounded-md border px-5 py-4 flex flex-wrap items-center justify-between gap-4 ${
-              verifyState.status === 'success'
+            role={isErrorTone ? 'alert' : 'status'}
+            className={`w-full rounded-md border px-5 py-4 flex flex-col gap-4 ${
+              verifyState.status === 'succeeded'
                 ? 'bg-success-container border-success text-on-success-container'
-                : verifyState.status === 'error'
+                : isErrorTone
                 ? 'bg-light-error-container border-light-error text-light-on-error-container'
+                : isWarningTone
+                ? 'bg-soft-beige/80 dark:bg-dark-surface-container-low border-gold-accent/60 text-charcoal dark:text-dark-on-surface'
                 : 'bg-light-surface-container-low border-light-outline-variant text-charcoal dark:text-dark-on-surface'
             }`}
           >
-            <div className="flex items-start gap-3">
-              {verifyState.status === 'verifying' && <Loader2 className="w-5 h-5 animate-spin shrink-0 mt-0.5" />}
-              {verifyState.status === 'success' && <CheckCircle2 className="w-5 h-5 shrink-0 mt-0.5" />}
-              {verifyState.status === 'error' && <AlertCircle className="w-5 h-5 shrink-0 mt-0.5" />}
-              <div className="flex flex-col gap-0.5">
-                <p className="font-body text-body-md font-medium">{verifyState.message}</p>
-                {verifyState.reference && (
-                  <p className="font-mono text-body-sm opacity-80">Reference: {verifyState.reference}</p>
+            <div className="flex flex-wrap items-start justify-between gap-4">
+              <div className="flex items-start gap-3 min-w-0">
+                {verifyState.status === 'verifying' && (
+                  <Loader2 className="w-5 h-5 animate-spin shrink-0 mt-0.5" />
                 )}
+                {verifyState.status === 'succeeded' && (
+                  <CheckCircle2 className="w-5 h-5 shrink-0 mt-0.5" />
+                )}
+                {verifyState.status === 'pending' && (
+                  <Clock className="w-5 h-5 shrink-0 mt-0.5 text-gold-accent" />
+                )}
+                {verifyState.status === 'auth_required' && (
+                  <Lock className="w-5 h-5 shrink-0 mt-0.5 text-gold-accent" />
+                )}
+                {(verifyState.status === 'failed' || verifyState.status === 'cancelled') && (
+                  <XCircle className="w-5 h-5 shrink-0 mt-0.5" />
+                )}
+                {(verifyState.status === 'invalid' ||
+                  verifyState.status === 'not_found' ||
+                  verifyState.status === 'unavailable') && (
+                  <AlertCircle className="w-5 h-5 shrink-0 mt-0.5" />
+                )}
+
+                <div className="flex flex-col gap-1 min-w-0">
+                  <p className="font-body text-title-sm font-semibold">
+                    {verifyState.status === 'verifying' && 'Verifying Payment'}
+                    {verifyState.status === 'succeeded' &&
+                      (verifyState.result?.alreadyProcessed
+                        ? 'Payment Already Verified'
+                        : 'Payment Verified')}
+                    {verifyState.status === 'pending' && 'Payment Pending Confirmation'}
+                    {verifyState.status === 'failed' && 'Payment Failed'}
+                    {verifyState.status === 'cancelled' && 'Payment Cancelled'}
+                    {verifyState.status === 'invalid' && 'Invalid Payment Reference'}
+                    {verifyState.status === 'not_found' && 'Transaction Not Found'}
+                    {verifyState.status === 'auth_required' && 'Sign In Required to Verify Payment'}
+                    {verifyState.status === 'unavailable' && 'Verification Temporarily Unavailable'}
+                  </p>
+                  <p className="font-body text-body-md">{verifyState.message}</p>
+                  {verifyState.reference && (
+                    <p className="font-mono text-body-sm opacity-80 break-all">
+                      Reference: {verifyState.reference}
+                    </p>
+                  )}
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                {verifyState.status === 'succeeded' && (
+                  <>
+                    {verifyState.result?.purpose === 'premium_report' &&
+                    verifyState.result.opportunityId ? (
+                      <Link to={ROUTES.opportunityDetails(verifyState.result.opportunityId)}>
+                        <Button type="button" variant="primary" size="sm">
+                          View Opportunity Report
+                        </Button>
+                      </Link>
+                    ) : null}
+                    <Link to={dashboardRoute}>
+                      <Button type="button" variant="primary" size="sm">
+                        Open Dashboard
+                      </Button>
+                    </Link>
+                  </>
+                )}
+
+                {verifyState.status === 'auth_required' && (
+                  <Link
+                    to={preservedLoginPath}
+                    state={{
+                      from: verifyState.reference
+                        ? buildPaystackVerificationPath(verifyState.reference)
+                        : ROUTES.pricing,
+                      paymentReference: verifyState.reference,
+                    }}
+                  >
+                    <Button type="button" variant="primary" size="sm">
+                      Sign In to Verify
+                    </Button>
+                  </Link>
+                )}
+
+                {(verifyState.status === 'pending' || verifyState.status === 'unavailable') &&
+                  verifyState.reference &&
+                  isAuthenticated && (
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      size="sm"
+                      onClick={() => void runVerification(verifyState.reference as string)}
+                    >
+                      <RefreshCw className="w-4 h-4" />
+                      <span>Check Status Again</span>
+                    </Button>
+                  )}
               </div>
             </div>
-            {verifyState.status === 'success' && (
-              <Link to={currentRole === 'owner' ? ROUTES.owner : ROUTES.investor}>
-                <Button type="button" variant="primary" size="sm">
-                  Open Dashboard
-                </Button>
-              </Link>
-            )}
-            {verifyState.status === 'error' && !isAuthenticated && (
-              <Link to={`${ROUTES.login}?redirect=${encodeURIComponent(ROUTES.pricing)}`}>
-                <Button type="button" variant="primary" size="sm">
-                  Sign In to Verify
-                </Button>
-              </Link>
+
+            {verifyState.result && verifyState.status === 'succeeded' && (
+              <dl className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-3 border-t border-success/30 text-body-sm">
+                <div>
+                  <dt className="opacity-75">Item</dt>
+                  <dd className="font-semibold">{verifyState.result.itemLabel}</dd>
+                </div>
+                <div>
+                  <dt className="opacity-75">Verified Amount</dt>
+                  <dd className="font-mono font-semibold tabular-nums">
+                    {formatPaystackAmount(
+                      verifyState.result.amountMinor,
+                      verifyState.result.currency
+                    )}{' '}
+                    ({verifyState.result.currency})
+                  </dd>
+                </div>
+                <div>
+                  <dt className="opacity-75">Status</dt>
+                  <dd className="font-semibold">
+                    {verifyState.result.alreadyProcessed
+                      ? 'Active (Previously Confirmed)'
+                      : 'Active & Confirmed'}
+                  </dd>
+                </div>
+              </dl>
             )}
           </div>
         )}
@@ -407,7 +602,7 @@ export const PricingPage: React.FC<PricingPageProps> = ({
                 Investor Premium
               </h2>
               <p className="font-body text-body-md text-light-on-surface-variant">
-                Unlock advanced AI diligence insights, priority deal access, and curated alerts.
+                Unlock advanced due-diligence reports, priority deal access, and curated alerts.
               </p>
               <p className="font-headline text-headline-lg text-charcoal dark:text-dark-on-surface py-4 tabular-nums">
                 {premiumPriceLabel}
@@ -446,7 +641,7 @@ export const PricingPage: React.FC<PricingPageProps> = ({
                 Investor Enterprise
               </h2>
               <p className="font-body text-body-md text-light-on-surface-variant">
-                Institutional deal sourcing, priority scouting, and portfolio-wide diligence support.
+                Institutional deal sourcing, priority deal review, and portfolio-wide diligence support.
               </p>
               <p className="font-headline text-headline-lg text-charcoal dark:text-dark-on-surface py-4 tabular-nums">
                 {enterprisePriceLabel}
@@ -481,7 +676,7 @@ export const PricingPage: React.FC<PricingPageProps> = ({
         </div>
 
         <p className="font-body text-body-sm text-light-on-surface-variant text-center max-w-2xl">
-          All card, bank transfer, and USSD checkouts are processed securely on Paystack&apos;s hosted payment page in Nigerian Naira (NGN). No card details touch OpportunityScout AI servers.
+          All card, bank transfer, and USSD checkouts are processed securely on Paystack&apos;s hosted payment page in Nigerian Naira (NGN). No card details touch OpportunityScout servers.
         </p>
       </section>
     </main>

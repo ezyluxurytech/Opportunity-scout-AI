@@ -6,6 +6,7 @@ import {
   ArrowRight,
   Briefcase,
   CheckCircle2,
+  CreditCard,
   Eye,
   EyeOff,
   KeyRound,
@@ -33,17 +34,25 @@ import { initSupabaseBrowserClient, isLiveSupabaseEnabled } from '../lib/supabas
 import {
   AuthActionError,
   completeOAuthCallbackLive,
+  getDashboardPathForRole,
+  isSelfRegisterRole,
   normalizeAuthErrorMessage,
   parseOAuthCallbackParams,
   requestPasswordResetLive,
   resendVerificationEmailLive,
+  resolvePostAuthRedirectPath,
   sanitizePostAuthRedirectPath,
+  SelfRegisterRole,
   signInLiveUser,
   signInWithGoogleLive,
   signOutLiveUser,
   signUpLiveUser,
   updatePasswordLive,
 } from '../services/supabaseData';
+import {
+  buildPaystackVerificationPath,
+  getPendingPaystackPayment,
+} from '../services/payments';
 
 const RESEND_COOLDOWN_SECONDS = 60;
 
@@ -79,10 +88,20 @@ const GoogleMark: React.FC = () => (
 );
 
 export function getDashboardRouteForRole(role: AccountRole): string {
-  if (role === 'admin') return ROUTES.admin;
-  if (role === 'investor') return ROUTES.investor;
-  if (role === 'scout') return ROUTES.scout;
-  return ROUTES.owner;
+  return getDashboardPathForRole(role);
+}
+
+function getAccountTypeLabel(role: SelfRegisterRole): string {
+  return role === 'owner' ? 'Opportunity Owner' : 'Investor';
+}
+
+function extractPaystackReferenceFromPath(path: string | null): string | null {
+  if (!path) return null;
+  const queryStart = path.indexOf('?');
+  if (queryStart === -1) return null;
+  const params = new URLSearchParams(path.slice(queryStart + 1));
+  const ref = (params.get('reference') || params.get('trxref') || '').trim();
+  return ref || null;
 }
 
 function useCooldownTimer(initialSeconds = 0) {
@@ -127,6 +146,7 @@ function useLiveSupabaseMode(): boolean {
 export const LoginPage: React.FC<AuthLoginProps> = ({ currentRole, onAuthSuccess }) => {
   const navigate = useNavigate();
   const location = useLocation();
+  const [searchParams] = useSearchParams();
   const routeState =
     (location.state as {
       from?: string;
@@ -134,9 +154,21 @@ export const LoginPage: React.FC<AuthLoginProps> = ({ currentRole, onAuthSuccess
       resetSuccess?: boolean;
       authError?: string;
       emailVerified?: boolean;
+      paymentReference?: string;
     } | null) ?? null;
 
-  const safeRequestedPath = sanitizePostAuthRedirectPath(routeState?.from);
+  const queryRedirect = searchParams.get('redirect');
+  const pendingPayment = getPendingPaystackPayment();
+  const safeRequestedPath =
+    sanitizePostAuthRedirectPath(queryRedirect) ||
+    sanitizePostAuthRedirectPath(routeState?.from) ||
+    (pendingPayment ? buildPaystackVerificationPath(pendingPayment.reference) : null);
+
+  const pendingPaymentReference =
+    routeState?.paymentReference ||
+    extractPaystackReferenceFromPath(safeRequestedPath) ||
+    pendingPayment?.reference ||
+    null;
 
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -168,12 +200,12 @@ export const LoginPage: React.FC<AuthLoginProps> = ({ currentRole, onAuthSuccess
     }
   }, [location.search, location.hash]);
 
-  // Redirect already authenticated users away from /login without looping
+  // Redirect already authenticated users away from /login without looping, respecting role authorization
   useEffect(() => {
-    if (currentRole) {
-      navigate(safeRequestedPath || getDashboardRouteForRole(currentRole), { replace: true });
+    if (currentRole && !isSubmitting) {
+      navigate(resolvePostAuthRedirectPath(currentRole, safeRequestedPath), { replace: true });
     }
-  }, [currentRole, navigate, safeRequestedPath]);
+  }, [currentRole, isSubmitting, navigate, safeRequestedPath]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -209,7 +241,9 @@ export const LoginPage: React.FC<AuthLoginProps> = ({ currentRole, onAuthSuccess
           name: liveProfile.profile.name,
           email: liveProfile.profile.email,
         });
-        navigate(safeRequestedPath || getDashboardRouteForRole(liveProfile.role), { replace: true });
+        navigate(resolvePostAuthRedirectPath(liveProfile.role, safeRequestedPath), {
+          replace: true,
+        });
       } catch (err: unknown) {
         setAuthError(
           normalizeAuthErrorMessage(err, 'Unable to sign in. Please check your credentials.')
@@ -224,18 +258,14 @@ export const LoginPage: React.FC<AuthLoginProps> = ({ currentRole, onAuthSuccess
       return;
     }
 
-    // Preview fallback when Supabase environment is not configured
-    let targetRole: AccountRole = selectedRole;
-    if (safeRequestedPath === ROUTES.owner) targetRole = 'owner';
-    if (safeRequestedPath === ROUTES.investor) targetRole = 'investor';
-    if (safeRequestedPath === ROUTES.admin) targetRole = 'admin';
-    if (safeRequestedPath === ROUTES.scout) targetRole = 'scout';
+    // Preview fallback when Supabase environment is not configured — always respect selectedRole
+    const targetRole: AccountRole = selectedRole;
 
     window.setTimeout(() => {
       onAuthSuccess(targetRole, { email: parsed.data.email });
       submitLockRef.current = false;
       setIsSubmitting(false);
-      navigate(safeRequestedPath || getDashboardRouteForRole(targetRole), { replace: true });
+      navigate(resolvePostAuthRedirectPath(targetRole, safeRequestedPath), { replace: true });
     }, 250);
   };
 
@@ -288,11 +318,25 @@ export const LoginPage: React.FC<AuthLoginProps> = ({ currentRole, onAuthSuccess
               Welcome Back
             </h1>
             <p className="font-body text-body-md text-light-on-surface-variant dark:text-dark-on-surface-variant">
-              Sign in to access your OpportunityScout AI workspace.
+              Sign in to access your OpportunityScout workspace.
             </p>
           </header>
 
-          {routeState?.authRequired && safeRequestedPath && (
+          {pendingPaymentReference && (
+            <div
+              role="status"
+              className="rounded-md bg-soft-beige/80 dark:bg-dark-surface-container-low border border-gold-accent/50 px-4 py-3 text-body-sm text-charcoal dark:text-dark-on-surface flex items-start gap-2.5"
+            >
+              <CreditCard className="w-4 h-4 text-gold-accent shrink-0 mt-0.5" />
+              <span>
+                Sign in to complete server-side verification of your Paystack payment (
+                <strong className="font-mono">{pendingPaymentReference}</strong>). You will be
+                returned automatically once signed in.
+              </span>
+            </div>
+          )}
+
+          {routeState?.authRequired && safeRequestedPath && !pendingPaymentReference && (
             <div
               role="status"
               className="rounded-md bg-soft-beige/80 dark:bg-dark-surface-container-low border border-gold-accent/40 px-4 py-3 text-body-sm text-charcoal dark:text-dark-on-surface flex items-start gap-2.5"
@@ -431,7 +475,6 @@ export const LoginPage: React.FC<AuthLoginProps> = ({ currentRole, onAuthSuccess
                 >
                   <option value="investor">Investor Workspace (/investor)</option>
                   <option value="owner">Opportunity Owner Workspace (/owner)</option>
-                  <option value="scout">Opportunity Scout Workspace (/scout)</option>
                   <option value="admin">Administrator Workspace (/admin)</option>
                 </select>
               </div>
@@ -477,8 +520,15 @@ export const LoginPage: React.FC<AuthLoginProps> = ({ currentRole, onAuthSuccess
           )}
 
           <p className="font-body text-body-sm text-center text-light-on-surface-variant dark:text-dark-on-surface-variant pt-2 border-t border-light-outline-variant/60">
-            New to OpportunityScout AI?{' '}
-            <Link to={ROUTES.register} className="text-light-primary dark:text-dark-primary font-semibold hover:underline">
+            New to OpportunityScout?{' '}
+            <Link
+              to={
+                safeRequestedPath
+                  ? `${ROUTES.register}?redirect=${encodeURIComponent(safeRequestedPath)}`
+                  : ROUTES.register
+              }
+              className="text-light-primary dark:text-dark-primary font-semibold hover:underline"
+            >
               Create an account
             </Link>
           </p>
@@ -493,13 +543,18 @@ export const LoginPage: React.FC<AuthLoginProps> = ({ currentRole, onAuthSuccess
    ============================================================================ */
 export const RegisterPage: React.FC<AuthRegisterProps> = ({ currentRole, onAuthSuccess }) => {
   const navigate = useNavigate();
-  const [searchParams] = useSearchParams();
+  const [searchParams, setSearchParams] = useSearchParams();
   const roleParam = searchParams.get('role');
-  const initialRole: 'investor' | 'owner' | null =
-    roleParam === 'investor' || roleParam === 'owner' ? roleParam : null;
+  const redirectParam = searchParams.get('redirect');
+  const pendingPayment = getPendingPaystackPayment();
+  const safeRequestedPath =
+    sanitizePostAuthRedirectPath(redirectParam) ||
+    (pendingPayment ? buildPaystackVerificationPath(pendingPayment.reference) : null);
+
+  const initialRole: SelfRegisterRole | null = isSelfRegisterRole(roleParam) ? roleParam : null;
 
   const [step, setStep] = useState<'account-type' | 'details'>(initialRole ? 'details' : 'account-type');
-  const [accountType, setAccountType] = useState<'investor' | 'owner'>(initialRole ?? 'investor');
+  const [accountType, setAccountType] = useState<SelfRegisterRole>(initialRole ?? 'investor');
   const [fullName, setFullName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -516,15 +571,33 @@ export const RegisterPage: React.FC<AuthRegisterProps> = ({ currentRole, onAuthS
   const submitLockRef = useRef(false);
   const liveSupabase = useLiveSupabaseMode();
 
+  // Keep selected registration role synchronized when navigating via /register?role=... links
   useEffect(() => {
-    if (currentRole) {
-      navigate(getDashboardRouteForRole(currentRole), { replace: true });
+    if (isSelfRegisterRole(roleParam)) {
+      setAccountType(roleParam);
+      setStep('details');
     }
-  }, [currentRole, navigate]);
+  }, [roleParam]);
 
-  const handleSelectAccountType = (type: 'investor' | 'owner') => {
+  useEffect(() => {
+    if (currentRole && !isSubmitting) {
+      navigate(resolvePostAuthRedirectPath(currentRole, safeRequestedPath), { replace: true });
+    }
+  }, [currentRole, isSubmitting, navigate, safeRequestedPath]);
+
+  const handleSelectAccountType = (type: SelfRegisterRole) => {
     setAccountType(type);
     setStep('details');
+    const nextParams = new URLSearchParams(searchParams);
+    nextParams.set('role', type);
+    setSearchParams(nextParams, { replace: true });
+  };
+
+  const handleChangeAccountType = () => {
+    setStep('account-type');
+    const nextParams = new URLSearchParams(searchParams);
+    nextParams.delete('role');
+    setSearchParams(nextParams, { replace: true });
   };
 
   const handleRegisterSubmit = async (e: React.FormEvent) => {
@@ -573,12 +646,19 @@ export const RegisterPage: React.FC<AuthRegisterProps> = ({ currentRole, onAuthS
               name: result.authProfile.profile.name,
               email: result.authProfile.profile.email,
             });
-            navigate(getDashboardRouteForRole(result.authProfile.role), { replace: true });
-          } else {
-            navigate(ROUTES.login, {
-              state: { emailVerified: true },
+            navigate(resolvePostAuthRedirectPath(result.authProfile.role, safeRequestedPath), {
               replace: true,
             });
+          } else {
+            navigate(
+              safeRequestedPath
+                ? `${ROUTES.login}?redirect=${encodeURIComponent(safeRequestedPath)}`
+                : ROUTES.login,
+              {
+                state: { emailVerified: true, from: safeRequestedPath ?? undefined },
+                replace: true,
+              }
+            );
           }
           return;
         }
@@ -626,7 +706,7 @@ export const RegisterPage: React.FC<AuthRegisterProps> = ({ currentRole, onAuthS
     }
     setIsGoogleLoading(true);
     try {
-      await signInWithGoogleLive({ accountType });
+      await signInWithGoogleLive({ accountType, nextPath: safeRequestedPath });
     } catch (err: unknown) {
       setSubmitError(
         normalizeAuthErrorMessage(err, 'Unable to start Google sign-up. Please try again.')
@@ -645,7 +725,7 @@ export const RegisterPage: React.FC<AuthRegisterProps> = ({ currentRole, onAuthS
                 Step 1 of 2 · Account Type
               </p>
               <h1 className="font-headline text-headline-lg text-charcoal dark:text-dark-on-surface">
-                How Will You Use OpportunityScout AI?
+                How Will You Use OpportunityScout?
               </h1>
               <p className="font-body text-body-lg text-light-on-surface-variant dark:text-dark-on-surface-variant">
                 Select your account type before completing registration so we can tailor your workspace.
@@ -671,7 +751,7 @@ export const RegisterPage: React.FC<AuthRegisterProps> = ({ currentRole, onAuthS
                       I&apos;m an Investor
                     </h2>
                     <p className="font-body text-body-md text-light-on-surface-variant dark:text-dark-on-surface-variant leading-relaxed">
-                      Discover promising businesses, innovative ideas, and executive talent with AI-assisted analysis and structured introductions.
+                      Discover promising businesses, innovative ideas, and executive talent with structured due-diligence briefs and direct introductions.
                     </p>
                   </div>
                 </div>
@@ -728,7 +808,14 @@ export const RegisterPage: React.FC<AuthRegisterProps> = ({ currentRole, onAuthS
 
             <p className="font-body text-body-md text-light-on-surface-variant dark:text-dark-on-surface-variant">
               Already have an account?{' '}
-              <Link to={ROUTES.login} className="text-light-primary dark:text-dark-primary font-semibold hover:underline">
+              <Link
+                to={
+                  safeRequestedPath
+                    ? `${ROUTES.login}?redirect=${encodeURIComponent(safeRequestedPath)}`
+                    : ROUTES.login
+                }
+                className="text-light-primary dark:text-dark-primary font-semibold hover:underline"
+              >
                 Sign in
               </Link>
             </p>
@@ -738,7 +825,7 @@ export const RegisterPage: React.FC<AuthRegisterProps> = ({ currentRole, onAuthS
             <div className="flex items-center justify-between gap-3">
               <button
                 type="button"
-                onClick={() => setStep('account-type')}
+                onClick={handleChangeAccountType}
                 disabled={isSubmitting || isGoogleLoading}
                 className="inline-flex items-center gap-1.5 font-body text-label-md text-light-on-surface-variant hover:text-charcoal cursor-pointer disabled:opacity-50"
               >
@@ -752,10 +839,10 @@ export const RegisterPage: React.FC<AuthRegisterProps> = ({ currentRole, onAuthS
 
             <header className="flex flex-col gap-1.5">
               <h1 className="font-headline text-headline-md text-charcoal dark:text-dark-on-surface">
-                Create Your {accountType === 'investor' ? 'Investor' : 'Opportunity Owner'} Account
+                Create Your {getAccountTypeLabel(accountType)} Account
               </h1>
               <p className="font-body text-body-md text-light-on-surface-variant dark:text-dark-on-surface-variant">
-                Complete your profile details to begin using OpportunityScout AI.
+                Complete your profile details to begin using OpportunityScout.
               </p>
             </header>
 
@@ -944,7 +1031,14 @@ export const RegisterPage: React.FC<AuthRegisterProps> = ({ currentRole, onAuthS
 
             <p className="font-body text-body-sm text-center text-light-on-surface-variant dark:text-dark-on-surface-variant pt-2 border-t border-light-outline-variant/60">
               Already registered?{' '}
-              <Link to={ROUTES.login} className="text-light-primary dark:text-dark-primary font-semibold hover:underline">
+              <Link
+                to={
+                  safeRequestedPath
+                    ? `${ROUTES.login}?redirect=${encodeURIComponent(safeRequestedPath)}`
+                    : ROUTES.login
+                }
+                className="text-light-primary dark:text-dark-primary font-semibold hover:underline"
+              >
                 Sign in
               </Link>
             </p>
@@ -1418,7 +1512,7 @@ export const VerifyEmailPage: React.FC<{ currentRole: AccountRole | null }> = ({
     (location.state as {
       email?: string;
       fullName?: string;
-      accountType?: 'investor' | 'owner';
+      accountType?: SelfRegisterRole;
       possibleExistingAccount?: boolean;
     } | null) ?? null;
 
@@ -1477,10 +1571,10 @@ export const VerifyEmailPage: React.FC<{ currentRole: AccountRole | null }> = ({
                 <>
                   We have sent a verification link to{' '}
                   <strong className="text-charcoal dark:text-dark-on-surface">{state.email}</strong>. Open the link in your inbox (or spam folder) to activate your{' '}
-                  {state.accountType === 'owner' ? 'Opportunity Owner' : 'Investor'} account.
+                  {getAccountTypeLabel(state.accountType ?? 'investor')} account.
                 </>
               ) : (
-                'Check your inbox for your OpportunityScout AI verification link to complete account activation.'
+                'Check your inbox for your OpportunityScout verification link to complete account activation.'
               )}
             </p>
           </header>
@@ -1593,7 +1687,11 @@ export const AuthCallbackPage: React.FC<AuthLoginProps> = ({ currentRole, onAuth
           name: result.authProfile.profile.name,
           email: result.authProfile.profile.email,
         });
-        const target = result.nextPath || getDashboardRouteForRole(result.authProfile.role);
+        const pendingPayment = getPendingPaystackPayment();
+        const fallbackNext =
+          result.nextPath ||
+          (pendingPayment ? buildPaystackVerificationPath(pendingPayment.reference) : null);
+        const target = resolvePostAuthRedirectPath(result.authProfile.role, fallbackNext);
         navigate(target, { replace: true });
         return;
       }

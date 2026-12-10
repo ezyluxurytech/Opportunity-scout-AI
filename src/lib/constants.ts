@@ -1,3 +1,11 @@
+export const BRAND = {
+  name: 'OpportunityScout',
+  tagline: 'Where Great Ideas Meet the Right Investors.',
+  category: 'Investment Opportunity Marketplace',
+  description:
+    'OpportunityScout is a digital investment marketplace that connects investors with promising business opportunities, enabling opportunity owners to showcase their ventures and connect with potential investors.',
+} as const;
+
 export const BRAND_TOKENS = {
   colors: {
     cream: '#F7F4EE',

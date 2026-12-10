@@ -1,5 +1,5 @@
 /**
- * OpportunityScout AI — Supabase PostgreSQL TypeScript Definitions
+ * OpportunityScout — Supabase PostgreSQL TypeScript Definitions
  * Mirrors supabase/migrations/0001_initial_schema.sql & 0002_rls_policies.sql
  */
 

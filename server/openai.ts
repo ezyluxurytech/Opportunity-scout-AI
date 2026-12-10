@@ -4,7 +4,7 @@ import type { Database, Json } from '../src/lib/supabase/database.types.js';
 import { isConfiguredEnvValue } from './env.js';
 
 /**
- * Server-Only OpenAI Integration Module (Sole AI Provider for OpportunityScout AI)
+ * Server-Only OpenAI Integration Module (Decision-Support Evaluation Service for OpportunityScout)
  *
  * Security & AI Safety Invariants:
  * - OPENAI_API_KEY is read strictly from server-side process.env and never exposed to browsers.
@@ -98,7 +98,7 @@ function normalizeStringArray(value: unknown, maxItems: number): string[] {
 }
 
 const OPPORTUNITY_ANALYSIS_SYSTEM_PROMPT = [
-  'You are an institutional emerging-market due diligence assistant for OpportunityScout AI.',
+  'You are an institutional emerging-market due diligence assistant for OpportunityScout.',
   'STRICT SAFETY & ACCURACY RULES:',
   '1. Provide structured decision support ONLY. Never offer investment guarantees, return promises, or buy/invest directives.',
   '2. NEVER state or imply that any submitted claim, financial figure, license, or document has been independently verified.',
@@ -117,7 +117,7 @@ const OPPORTUNITY_ANALYSIS_SYSTEM_PROMPT = [
 ].join('\n');
 
 const INVESTOR_RECOMMENDATIONS_SYSTEM_PROMPT = [
-  'You are a mandate-alignment assistant for OpportunityScout AI.',
+  'You are a mandate-alignment assistant for OpportunityScout.',
   'STRICT SAFETY & ACCURACY RULES:',
   '1. Provide decision support only — never guarantee investment outcomes or claim opportunities are independently verified.',
   '2. Only rank opportunity IDs that exist verbatim in the provided opportunities list.',

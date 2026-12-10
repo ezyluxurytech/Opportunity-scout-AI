@@ -55,6 +55,12 @@ export class AuthActionError extends Error {
   }
 }
 
+export type SelfRegisterRole = 'investor' | 'owner';
+
+export function isSelfRegisterRole(value: unknown): value is SelfRegisterRole {
+  return value === 'investor' || value === 'owner';
+}
+
 export interface ParsedOAuthCallbackParams {
   code: string | null;
   accessToken: string | null;
@@ -63,6 +69,8 @@ export interface ParsedOAuthCallbackParams {
   errorCode: string | null;
   errorDescription: string | null;
   isCancelled: boolean;
+  intentRole: SelfRegisterRole | null;
+  nextPath: string | null;
 }
 
 export type OAuthCallbackResult =
@@ -238,6 +246,40 @@ export function sanitizePostAuthRedirectPath(rawPath: string | null | undefined)
   return trimmed;
 }
 
+export function getDashboardPathForRole(role: AccountRole): string {
+  if (role === 'admin') return '/admin';
+  if (role === 'investor') return '/investor';
+  return '/owner';
+}
+
+export function isPathAuthorizedForRole(role: AccountRole, rawPath: string): boolean {
+  const safePath = sanitizePostAuthRedirectPath(rawPath);
+  if (!safePath) return false;
+  const pathname = safePath.split('?')[0].split('#')[0];
+
+  if (pathname === '/admin' || pathname.startsWith('/admin/')) {
+    return role === 'admin';
+  }
+  if (pathname === '/owner' || pathname.startsWith('/owner/')) {
+    return role === 'owner' || role === 'admin';
+  }
+  if (pathname === '/investor' || pathname.startsWith('/investor/')) {
+    return role === 'investor' || role === 'admin';
+  }
+  return true;
+}
+
+export function resolvePostAuthRedirectPath(
+  role: AccountRole,
+  requestedPath: string | null | undefined
+): string {
+  const safePath = sanitizePostAuthRedirectPath(requestedPath);
+  if (safePath && isPathAuthorizedForRole(role, safePath)) {
+    return safePath;
+  }
+  return getDashboardPathForRole(role);
+}
+
 export function parseOAuthCallbackParams(search: string, hash: string): ParsedOAuthCallbackParams {
   const queryParams = new URLSearchParams(search.startsWith('?') ? search.slice(1) : search);
   const cleanHash = hash.startsWith('#') ? hash.slice(1) : hash;
@@ -255,6 +297,14 @@ export function parseOAuthCallbackParams(search: string, hash: string): ParsedOA
   const errorDescription =
     queryParams.get('error_description') || hashParams.get('error_description');
 
+  const rawIntentRole = queryParams.get('intent_role') || hashParams.get('intent_role');
+  const intentRole: SelfRegisterRole | null = isSelfRegisterRole(rawIntentRole)
+    ? rawIntentRole
+    : null;
+  const nextPath = sanitizePostAuthRedirectPath(
+    queryParams.get('next') || hashParams.get('next')
+  );
+
   const combinedErr = `${errorCode ?? ''} ${errorDescription ?? ''}`.toLowerCase();
   const isCancelled =
     Boolean(errorCode) &&
@@ -270,6 +320,8 @@ export function parseOAuthCallbackParams(search: string, hash: string): ParsedOA
     errorCode,
     errorDescription,
     isCancelled,
+    intentRole,
+    nextPath,
   };
 }
 
@@ -284,14 +336,14 @@ export function sanitizeStorageFileName(fileName: string): string {
 }
 
 export function savePendingOAuthIntent(intent: {
-  accountType?: 'investor' | 'owner';
+  accountType?: SelfRegisterRole;
   nextPath?: string | null;
 }): void {
   if (typeof window === 'undefined') return;
   try {
     const safeNext = sanitizePostAuthRedirectPath(intent.nextPath);
-    const payload: { accountType?: 'investor' | 'owner'; nextPath?: string } = {};
-    if (intent.accountType === 'investor' || intent.accountType === 'owner') {
+    const payload: { accountType?: SelfRegisterRole; nextPath?: string } = {};
+    if (isSelfRegisterRole(intent.accountType)) {
       payload.accountType = intent.accountType;
     }
     if (safeNext) {
@@ -304,7 +356,7 @@ export function savePendingOAuthIntent(intent: {
 }
 
 export function consumePendingOAuthIntent(): {
-  accountType?: 'investor' | 'owner';
+  accountType?: SelfRegisterRole;
   nextPath?: string | null;
 } | null {
   if (typeof window === 'undefined') return null;
@@ -313,10 +365,9 @@ export function consumePendingOAuthIntent(): {
     window.sessionStorage.removeItem(PENDING_OAUTH_STORAGE_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Record<string, unknown>;
-    const accountType =
-      parsed.accountType === 'owner' || parsed.accountType === 'investor'
-        ? parsed.accountType
-        : undefined;
+    const accountType = isSelfRegisterRole(parsed.accountType)
+      ? parsed.accountType
+      : undefined;
     const nextPath = sanitizePostAuthRedirectPath(
       typeof parsed.nextPath === 'string' ? parsed.nextPath : null
     );
@@ -555,13 +606,13 @@ export async function signUpLiveUser(params: {
   email: string;
   password: string;
   fullName: string;
-  accountType: 'investor' | 'owner';
+  accountType: SelfRegisterRole;
 }): Promise<{
   needsEmailConfirmation: boolean;
   possibleExistingAccount: boolean;
   authProfile: LiveAuthProfile | null;
 }> {
-  if (params.accountType !== 'investor' && params.accountType !== 'owner') {
+  if (!isSelfRegisterRole(params.accountType)) {
     throw new AuthActionError('Invalid account type selected.');
   }
 
@@ -569,8 +620,8 @@ export async function signUpLiveUser(params: {
   const normalizedEmail = params.email.trim().toLowerCase();
   const trimmedName = params.fullName.trim();
 
-  // Attempt server-side auto-confirmed registration first so new Investor/Owner accounts
-  // activate cleanly without getting stuck behind Supabase's restricted built-in SMTP mailer.
+  // Attempt server-side auto-confirmed registration first so new Investor/Owner/Scout accounts
+  // activate cleanly with authoritative role persistence in public.profiles and role tables.
   let shouldFallbackToClientSignUp = false;
   try {
     const res = await fetch('/api/auth/register', {
@@ -674,22 +725,34 @@ export async function signUpLiveUser(params: {
 }
 
 export async function signInWithGoogleLive(options?: {
-  accountType?: 'investor' | 'owner';
+  accountType?: SelfRegisterRole;
   nextPath?: string | null;
 }): Promise<void> {
   const client = await ensureBrowserClient();
+  const safeNext = sanitizePostAuthRedirectPath(options?.nextPath);
+  const validRole = isSelfRegisterRole(options?.accountType) ? options?.accountType : undefined;
 
-  if (options?.accountType || options?.nextPath) {
+  if (validRole || safeNext) {
     savePendingOAuthIntent({
-      accountType: options.accountType,
-      nextPath: options.nextPath,
+      accountType: validRole,
+      nextPath: safeNext,
     });
+  }
+
+  // Attach intent_role and next to callback URL as a durable complement to sessionStorage
+  // (server-side /api/auth/complete-onboarding strictly validates single-use eligibility).
+  const callbackUrl = new URL('/auth/callback', window.location.origin);
+  if (validRole) {
+    callbackUrl.searchParams.set('intent_role', validRole);
+  }
+  if (safeNext) {
+    callbackUrl.searchParams.set('next', safeNext);
   }
 
   const { error } = await client.auth.signInWithOAuth({
     provider: 'google',
     options: {
-      redirectTo: `${window.location.origin}/auth/callback`,
+      redirectTo: callbackUrl.toString(),
       queryParams: {
         prompt: 'select_account',
       },
@@ -702,6 +765,48 @@ export async function signInWithGoogleLive(options?: {
       'Unable to start Google sign-in. Please try again.'
     );
   }
+}
+
+async function applyOAuthRoleOnboarding(
+  client: SupabaseClient<Database>,
+  targetRole: SelfRegisterRole
+): Promise<boolean> {
+  // Primary path: Express server endpoint validates OAuth provider, freshness, zero-activity,
+  // and single-use flag via admin client so Investor and Opportunity Owner onboarding work reliably.
+  try {
+    const authHeaders = await getBearerAuthHeaders();
+    if (authHeaders.Authorization) {
+      const res = await fetch('/api/auth/complete-onboarding', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...authHeaders,
+        },
+        body: JSON.stringify({ targetRole }),
+      });
+
+      if (res.ok) {
+        const body = (await res.json().catch(() => ({}))) as {
+          applied?: boolean;
+          onboardingApplied?: boolean;
+        };
+        return Boolean(body.applied ?? body.onboardingApplied);
+      }
+
+      // 4xx means the server explicitly rejected onboarding (e.g. existing user or already claimed);
+      // do not override or retry via RPC.
+      if (res.status >= 400 && res.status < 500) {
+        return false;
+      }
+    }
+  } catch {
+    // Fall through to DB RPC fallback if API route is momentarily unreachable
+  }
+
+  const { error: rpcErr } = await client.rpc('complete_initial_account_type', {
+    target_role: targetRole,
+  });
+  return !rpcErr;
 }
 
 export async function completeOAuthCallbackLive(
@@ -779,15 +884,15 @@ export async function completeOAuthCallbackLive(
     }
 
     const pendingIntent = consumePendingOAuthIntent();
-    let roleOnboardingApplied = false;
+    const requestedIntentRole: SelfRegisterRole | null =
+      parsed.intentRole ?? pendingIntent?.accountType ?? null;
+    const resolvedNextPath = sanitizePostAuthRedirectPath(
+      parsed.nextPath ?? pendingIntent?.nextPath
+    );
 
-    if (pendingIntent?.accountType === 'owner') {
-      const { error: rpcErr } = await client.rpc('complete_initial_account_type', {
-        target_role: 'owner',
-      });
-      if (!rpcErr) {
-        roleOnboardingApplied = true;
-      }
+    let roleOnboardingApplied = false;
+    if (requestedIntentRole) {
+      roleOnboardingApplied = await applyOAuthRoleOnboarding(client, requestedIntentRole);
     }
 
     const authProfile = await loadCurrentLiveAuthProfile(client);
@@ -803,7 +908,7 @@ export async function completeOAuthCallbackLive(
     return {
       status: 'authenticated',
       authProfile,
-      nextPath: sanitizePostAuthRedirectPath(pendingIntent?.nextPath),
+      nextPath: resolvedNextPath,
       roleOnboardingApplied,
     };
   } catch (err: unknown) {
@@ -971,14 +1076,14 @@ export async function fetchLiveOpportunities(
       ownerAvatar: IMAGES.ownerPortrait,
       ownerBio:
         ownerInfo?.public_summary ||
-        'Opportunity owner profile managed under OpportunityScout AI privacy controls.',
+        'Opportunity owner profile managed under OpportunityScout privacy controls.',
       ownerPrivacyMode: o.owner_privacy_mode,
       fundingTarget: o.funding_target_label || 'Undisclosed',
       metrics: parseMetrics(o.key_metrics),
       milestones: parseMilestones(o.milestones),
       documents: docsByOpp.get(o.id) ?? [],
       aiAnalysis: aiByOpp.get(o.id) ?? {
-        summary: 'AI due diligence analysis has not been run yet for this opportunity.',
+        summary: 'Due-diligence evaluation has not been run yet for this opportunity.',
         suggestedCategory: o.sector,
         missingInformation: ['Audited financial statements', 'Capital deployment milestones'],
         reviewQuestions: ['What are the key traction milestones for the next 12 months?'],

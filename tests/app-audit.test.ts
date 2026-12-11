@@ -407,4 +407,27 @@ describe('OpportunityScout Full Application Audit — Regression Suite', () => {
     expect(indexHtml).not.toMatch(/Opportunity\s*Scout\s*AI/i);
     expect(indexHtml).toContain('OpportunityScout');
   });
+
+  it('Google OAuth callback regression: AuthCallbackPage never strands spinner on parent re-render or PKCE race', () => {
+    const authPagesSource = readProjectFile('src/pages/AuthPages.tsx');
+    const appSource = readProjectFile('src/App.tsx');
+    const supabaseDataSource = readProjectFile('src/services/supabaseData.ts');
+
+    // App memoizes handleAuthSuccess
+    expect(appSource).toContain('const handleAuthSuccess = useCallback(');
+
+    // AuthCallbackPage keeps callbacks in refs, reuses in-flight promise across remounts, and has timeout/catch recovery
+    const callbackSection = authPagesSource.slice(
+      authPagesSource.indexOf('export const AuthCallbackPage')
+    );
+    expect(callbackSection).toContain('onAuthSuccessRef');
+    expect(callbackSection).toContain('inFlightCallbackRef');
+    expect(callbackSection).toContain('[location.search, location.hash, attemptId]');
+    expect(callbackSection).not.toContain('[location.search, location.hash, navigate, onAuthSuccess]');
+    expect(callbackSection).toContain('Try Again');
+
+    // completeOAuthCallbackLive checks post-error getSession() and waits for detectSessionInUrl SIGNED_IN
+    expect(supabaseDataSource).toContain('waitForOAuthSession');
+    expect(supabaseDataSource).toContain('const controller = new AbortController()');
+  });
 });

@@ -549,9 +549,10 @@ export async function loadCurrentLiveAuthProfile(
     .eq('id', user.id)
     .maybeSingle();
 
-  // Brief single retry to accommodate post-OAuth signup trigger replication
-  if (!profileRow && !error) {
-    await new Promise((resolve) => setTimeout(resolve, 250));
+  // Brief retries to accommodate post-OAuth signup trigger replication
+  for (const delayMs of [250, 500]) {
+    if (profileRow || error) break;
+    await new Promise((resolve) => setTimeout(resolve, delayMs));
     const retry = await client
       .from('profiles')
       .select('id, email, full_name, role, account_status, organization, location, avatar_url')
@@ -826,37 +827,84 @@ async function applyOAuthRoleOnboarding(
   try {
     const authHeaders = await getBearerAuthHeaders();
     if (authHeaders.Authorization) {
-      const res = await fetch('/api/auth/complete-onboarding', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...authHeaders,
-        },
-        body: JSON.stringify({ targetRole }),
-      });
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 8000);
+      try {
+        const res = await fetch('/api/auth/complete-onboarding', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...authHeaders,
+          },
+          body: JSON.stringify({ targetRole }),
+          signal: controller.signal,
+        });
 
-      if (res.ok) {
-        const body = (await res.json().catch(() => ({}))) as {
-          applied?: boolean;
-          onboardingApplied?: boolean;
-        };
-        return Boolean(body.applied ?? body.onboardingApplied);
-      }
+        if (res.ok) {
+          const body = (await res.json().catch(() => ({}))) as {
+            applied?: boolean;
+            onboardingApplied?: boolean;
+          };
+          return Boolean(body.applied ?? body.onboardingApplied);
+        }
 
-      // 4xx means the server explicitly rejected onboarding (e.g. existing user or already claimed);
-      // do not override or retry via RPC.
-      if (res.status >= 400 && res.status < 500) {
-        return false;
+        // 4xx means the server explicitly rejected onboarding (e.g. existing user or already claimed);
+        // do not override or retry via RPC.
+        if (res.status >= 400 && res.status < 500) {
+          return false;
+        }
+      } finally {
+        clearTimeout(timeoutId);
       }
     }
   } catch {
-    // Fall through to DB RPC fallback if API route is momentarily unreachable
+    // Fall through to DB RPC fallback if API route is momentarily unreachable or timed out
   }
 
-  const { error: rpcErr } = await client.rpc('complete_initial_account_type', {
-    target_role: targetRole,
+  try {
+    const { error: rpcErr } = await client.rpc('complete_initial_account_type', {
+      target_role: targetRole,
+    });
+    return !rpcErr;
+  } catch {
+    return false;
+  }
+}
+
+async function waitForOAuthSession(
+  client: SupabaseClient<Database>,
+  timeoutMs = 3500
+): Promise<boolean> {
+  const initial = await client.auth.getSession();
+  if (initial.data.session) return true;
+
+  return new Promise<boolean>((resolve) => {
+    let settled = false;
+    const finish = (found: boolean) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      subscription.unsubscribe();
+      resolve(found);
+    };
+
+    const {
+      data: { subscription },
+    } = client.auth.onAuthStateChange((_event, session) => {
+      if (session) {
+        finish(true);
+      }
+    });
+
+    const timer = setTimeout(async () => {
+      try {
+        const latest = await client.auth.getSession();
+        finish(Boolean(latest.data.session));
+      } catch {
+        finish(false);
+      }
+    }, timeoutMs);
   });
-  return !rpcErr;
 }
 
 export async function completeOAuthCallbackLive(
@@ -887,6 +935,10 @@ export async function completeOAuthCallbackLive(
           if (existing.session) return;
           const { error } = await client.auth.exchangeCodeForSession(parsed.code as string);
           if (error) {
+            // Supabase detectSessionInUrl may have already exchanged this single-use PKCE code
+            // concurrently; verify whether a valid session is now active before surfacing an error.
+            const { data: postCheck } = await client.auth.getSession();
+            if (postCheck.session) return;
             throw toAuthActionError(
               error,
               'Your sign-in link has expired or was already used. Please sign in again.'
@@ -910,15 +962,18 @@ export async function completeOAuthCallbackLive(
         refresh_token: parsed.refreshToken,
       });
       if (error) {
-        throw toAuthActionError(
-          error,
-          'Unable to complete your sign-in session. Please try again.'
-        );
+        const { data: postCheck } = await client.auth.getSession();
+        if (!postCheck.session) {
+          throw toAuthActionError(
+            error,
+            'Unable to complete your sign-in session. Please try again.'
+          );
+        }
       }
     }
 
-    const { data: sessionData } = await client.auth.getSession();
-    if (!sessionData.session) {
+    const hasSession = await waitForOAuthSession(client);
+    if (!hasSession) {
       return {
         status: 'error',
         message:

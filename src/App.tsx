@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, Route, Routes, useLocation } from 'react-router-dom';
 import {
   DEFAULT_USER_PROFILES,
@@ -291,28 +291,31 @@ export default function App() {
     }
   };
 
-  const handleAuthSuccess = (
-    role: AccountRole,
-    details?: { id?: string; name?: string; email?: string }
-  ) => {
-    if (details?.id) {
-      setCurrentUserId(details.id);
-    }
-    setCurrentRole(role);
-    if (details?.name || details?.email) {
-      setUserProfiles((prev) => ({
-        ...prev,
-        [role]: {
-          ...prev[role],
-          name: details.name || prev[role].name,
-          email: details.email || prev[role].email,
-        },
-      }));
-    }
-    if (isLiveSupabaseEnabled() && refreshWorkspaceRef.current) {
-      void refreshWorkspaceRef.current();
-    }
-  };
+  const handleAuthSuccess = useCallback(
+    (
+      role: AccountRole,
+      details?: { id?: string; name?: string; email?: string }
+    ) => {
+      if (details?.id) {
+        setCurrentUserId(details.id);
+      }
+      setCurrentRole(role);
+      if (details?.name || details?.email) {
+        setUserProfiles((prev) => ({
+          ...prev,
+          [role]: {
+            ...prev[role],
+            name: details.name || prev[role].name,
+            email: details.email || prev[role].email,
+          },
+        }));
+      }
+      if (isLiveSupabaseEnabled() && refreshWorkspaceRef.current) {
+        void refreshWorkspaceRef.current();
+      }
+    },
+    []
+  );
 
   const handleSwitchRole = (nextRole: AccountRole) => {
     // In live Supabase mode, non-admin users cannot escalate or spoof workspace roles client-side

@@ -1661,56 +1661,108 @@ export const AuthCallbackPage: React.FC<AuthLoginProps> = ({ currentRole, onAuth
   const location = useLocation();
   const [status, setStatus] = useState<'processing' | 'error' | 'cancelled'>('processing');
   const [message, setMessage] = useState<string>('Completing secure sign-in...');
-  const handledKeyRef = useRef<string | null>(null);
+  const [attemptId, setAttemptId] = useState(0);
+
+  // Keep latest callbacks in refs so parent re-renders (e.g. App authHydrating flipping false)
+  // NEVER cancel the in-flight OAuth completion effect.
+  const onAuthSuccessRef = useRef(onAuthSuccess);
+  onAuthSuccessRef.current = onAuthSuccess;
+  const navigateRef = useRef(navigate);
+  navigateRef.current = navigate;
+
+  // Store the in-flight promise by callback key so React StrictMode remounts attach to
+  // the same completion result instead of bailing out and stranding the spinner forever.
+  const inFlightCallbackRef = useRef<{
+    key: string;
+    promise: Promise<Awaited<ReturnType<typeof completeOAuthCallbackLive>> | null>;
+  } | null>(null);
 
   useEffect(() => {
-    const callbackKey = `${location.search}|${location.hash}`;
-    if (handledKeyRef.current === callbackKey) return;
-    handledKeyRef.current = callbackKey;
+    let mounted = true;
+    const callbackKey = `${location.search}|${location.hash}|${attemptId}`;
 
-    let active = true;
+    setStatus('processing');
+    setMessage('Completing secure sign-in...');
 
-    const finalize = async () => {
-      const liveClient = await initSupabaseBrowserClient();
-      if (!active) return;
-      if (!liveClient) {
-        navigate(ROUTES.login, { replace: true });
-        return;
-      }
+    const timeoutHandle = window.setTimeout(() => {
+      if (!mounted) return;
+      setStatus('error');
+      setMessage(
+        'Sign-in is taking longer than expected. Please retry or return to the Sign In page.'
+      );
+    }, 20_000);
 
-      const result = await completeOAuthCallbackLive(location.search, location.hash);
-      if (!active) return;
+    let callbackPromise =
+      inFlightCallbackRef.current?.key === callbackKey
+        ? inFlightCallbackRef.current.promise
+        : null;
 
-      if (result.status === 'authenticated') {
-        onAuthSuccess(result.authProfile.role, {
-          id: result.authProfile.id,
-          name: result.authProfile.profile.name,
-          email: result.authProfile.profile.email,
-        });
-        const pendingPayment = getPendingPaystackPayment();
-        const fallbackNext =
-          result.nextPath ||
-          (pendingPayment ? buildPaystackVerificationPath(pendingPayment.reference) : null);
-        const target = resolvePostAuthRedirectPath(result.authProfile.role, fallbackNext);
-        navigate(target, { replace: true });
-        return;
-      }
+    if (!callbackPromise) {
+      callbackPromise = (async () => {
+        const liveClient = await initSupabaseBrowserClient();
+        if (!liveClient) {
+          return null;
+        }
+        return completeOAuthCallbackLive(location.search, location.hash);
+      })();
+      inFlightCallbackRef.current = { key: callbackKey, promise: callbackPromise };
+    }
 
-      if (result.status === 'recovery') {
-        navigate(result.nextPath, { replace: true });
-        return;
-      }
+    callbackPromise
+      .then((result) => {
+        window.clearTimeout(timeoutHandle);
+        if (!mounted) return;
 
-      setStatus(result.status);
-      setMessage(result.message);
-    };
+        if (!result) {
+          navigateRef.current(ROUTES.login, { replace: true });
+          return;
+        }
 
-    void finalize();
+        if (result.status === 'authenticated') {
+          onAuthSuccessRef.current(result.authProfile.role, {
+            id: result.authProfile.id,
+            name: result.authProfile.profile.name,
+            email: result.authProfile.profile.email,
+          });
+          const pendingPayment = getPendingPaystackPayment();
+          const fallbackNext =
+            result.nextPath ||
+            (pendingPayment ? buildPaystackVerificationPath(pendingPayment.reference) : null);
+          const target = resolvePostAuthRedirectPath(result.authProfile.role, fallbackNext);
+          navigateRef.current(target, { replace: true });
+          return;
+        }
+
+        if (result.status === 'recovery') {
+          navigateRef.current(result.nextPath, { replace: true });
+          return;
+        }
+
+        setStatus(result.status);
+        setMessage(result.message);
+      })
+      .catch((err: unknown) => {
+        window.clearTimeout(timeoutHandle);
+        if (!mounted) return;
+        setStatus('error');
+        setMessage(
+          normalizeAuthErrorMessage(
+            err,
+            'Unable to complete sign-in right now. Please try signing in again.'
+          )
+        );
+      });
 
     return () => {
-      active = false;
+      mounted = false;
+      window.clearTimeout(timeoutHandle);
     };
-  }, [location.search, location.hash, navigate, onAuthSuccess]);
+  }, [location.search, location.hash, attemptId]);
+
+  const handleRetry = () => {
+    inFlightCallbackRef.current = null;
+    setAttemptId((prev) => prev + 1);
+  };
 
   return (
     <PublicLayout currentRole={currentRole} minimalHeader>
@@ -1739,6 +1791,18 @@ export const AuthCallbackPage: React.FC<AuthLoginProps> = ({ currentRole, onAuth
 
           {status !== 'processing' && (
             <div className="w-full flex flex-col gap-3">
+              {status === 'error' && (
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="lg"
+                  onClick={handleRetry}
+                  className="w-full"
+                >
+                  <RefreshCw className="w-4 h-4" />
+                  <span>Try Again</span>
+                </Button>
+              )}
               <Link to={ROUTES.login} className="block">
                 <Button variant="primary" size="lg" className="w-full">
                   Return to Sign In

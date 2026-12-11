@@ -3,6 +3,7 @@ import { Link, useSearchParams } from 'react-router-dom';
 import { Bookmark, BookmarkCheck, Info, MapPin, Search, SearchX } from 'lucide-react';
 import { Opportunity, OpportunityCategory } from '../types';
 import { ROUTES, SAMPLE_DATA_DISCLAIMER } from '../lib/constants';
+import { isLiveSupabaseEnabled } from '../lib/supabase/client';
 import { Button } from '../components/ui/button';
 import { SafeImage } from '../components/SafeImage';
 
@@ -99,13 +100,19 @@ export const DiscoverPage: React.FC<DiscoverPageProps> = ({
     setCategoryFilter('All Categories');
     setSectorFilter('All Sectors');
     setLocationFilter('All Locations');
+    setActiveTab('All');
+    setSearchParams({});
   };
 
   const hasActiveFilter =
     Boolean(searchQuery.trim()) ||
     sectorFilter !== 'All Sectors' ||
     locationFilter !== 'All Locations' ||
-    categoryFilter !== 'All Categories';
+    categoryFilter !== 'All Categories' ||
+    activeTab !== 'All';
+
+  const showSampleNotice =
+    !isLiveSupabaseEnabled() || opportunities.some((o) => o.isSampleData);
 
   return (
     <main className="flex-1 max-w-7xl w-full mx-auto px-6 md:px-8 py-10 flex flex-col gap-8">
@@ -119,16 +126,18 @@ export const DiscoverPage: React.FC<DiscoverPageProps> = ({
         </p>
       </div>
 
-      {/* Clear Sample Data Notice */}
-      <div
-        role="note"
-        className="bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant rounded-md px-4 py-3 flex items-start gap-3"
-      >
-        <Info className="w-4 h-4 text-light-primary dark:text-dark-primary shrink-0 mt-0.5" aria-hidden="true" />
-        <p className="font-body text-body-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">
-          {SAMPLE_DATA_DISCLAIMER}
-        </p>
-      </div>
+      {/* Clear Sample Data Notice (only shown when preview/sample records are present) */}
+      {showSampleNotice && (
+        <div
+          role="note"
+          className="bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant rounded-md px-4 py-3 flex items-start gap-3"
+        >
+          <Info className="w-4 h-4 text-light-primary dark:text-dark-primary shrink-0 mt-0.5" aria-hidden="true" />
+          <p className="font-body text-body-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">
+            {SAMPLE_DATA_DISCLAIMER}
+          </p>
+        </div>
+      )}
 
       {/* Search & Filter Bar */}
       <section className="bg-light-surface-container-lowest dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant rounded-md p-4 shadow-xs">

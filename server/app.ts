@@ -10,11 +10,8 @@ import {
 import { getDetailedEnvDiagnostics, isConfiguredEnvValue, isValidSupabaseUrl } from './env.js';
 import {
   AuthenticatedRequest,
-  issueAuthorizedDocumentSignedUrl,
-  issueAuthorizedMessageAttachmentSignedUrl,
-  requireActiveAccount,
-  requireAuth,
-  requireRole,
+  AuthMiddlewareDeps,
+  createAuthMiddleware,
   UUID_PATTERN,
 } from './middleware/auth.js';
 import { createRateLimiter } from './middleware/rateLimit.js';
@@ -26,6 +23,8 @@ import {
   runOpenAIOpportunityAnalysis,
 } from './openai.js';
 import {
+  checkCatalogItemEligibility,
+  EffectiveSubscriptionState,
   fetchVerifiedPaystackTransaction,
   getPaystackMode,
   getPaystackStatus,
@@ -35,8 +34,11 @@ import {
   PAYSTACK_CATALOG,
   PaystackCatalogItemId,
   PaystackVerifiedTransaction,
+  RawSubscriptionRow,
   reconcileVerifiedPaystackTransaction,
+  resolveEffectiveSubscription,
   resolvePaystackSecretKey,
+  resolvePaystackWebhookSecret,
   verifyPaystackWebhookSignature,
 } from './paystack.js';
 
@@ -74,9 +76,22 @@ export function resolveCanonicalAppUrl(
  * - All secrets (SUPABASE_SERVICE_ROLE_KEY, OPENAI_API_KEY, PAYSTACK_SECRET_KEY,
  *   PAYSTACK_WEBHOOK_SECRET) remain strictly server-side.
  */
-export function createApiApp(): express.Express {
+export function createApiApp(customDeps?: Partial<AuthMiddlewareDeps>): express.Express {
   const app = express();
   app.disable('x-powered-by');
+
+  const resolveAdminClient = customDeps?.getAdminClient ?? getSupabaseAdminClient;
+  const resolveUserClient = customDeps?.createUserClient ?? createUserSupabaseClient;
+  const {
+    requireAuth,
+    requireActiveAccount,
+    requireRole,
+    issueAuthorizedDocumentSignedUrl,
+    issueAuthorizedMessageAttachmentSignedUrl,
+  } = createAuthMiddleware({
+    createUserClient: resolveUserClient,
+    getAdminClient: resolveAdminClient,
+  });
 
   const aiRateLimiter = createRateLimiter({
     windowMs: 60_000,
@@ -169,7 +184,7 @@ export function createApiApp(): express.Express {
       });
     }
 
-    const adminClient = getSupabaseAdminClient();
+    const adminClient = resolveAdminClient();
     if (!adminClient) {
       return res.status(200).json({
         autoConfirmed: false,
@@ -267,7 +282,7 @@ export function createApiApp(): express.Express {
         });
       }
 
-      const adminClient = getSupabaseAdminClient();
+      const adminClient = resolveAdminClient();
       if (!adminClient) {
         return res.status(503).json({ error: 'Onboarding service is not configured.' });
       }
@@ -484,15 +499,81 @@ export function createApiApp(): express.Express {
       .default([]),
     milestones: z
       .array(
-        z.object({
-          phase: z.string().trim().min(1).max(120),
-          status: z.enum(['Completed', 'In Progress', 'Upcoming']),
-          date: z.string().trim().min(1).max(60),
-        })
+        z
+          .object({
+            title: z.string().trim().min(1).max(120).optional(),
+            phase: z.string().trim().min(1).max(120).optional(),
+            status: z.enum(['Completed', 'In Progress', 'Upcoming']),
+            date: z.string().trim().min(1).max(60),
+          })
+          .refine((m) => Boolean(m.title || m.phase), {
+            message: 'Each milestone must include a title.',
+          })
+          .transform((m) => ({
+            title: (m.title ?? m.phase ?? '').trim(),
+            status: m.status,
+            date: m.date,
+          }))
       )
       .max(12)
       .default([]),
   });
+
+  async function loadUserSubscriptionAndReports(
+    client: NonNullable<AuthenticatedRequest['userSupabase']>,
+    userId: string,
+    role: NonNullable<AuthenticatedRequest['authUser']>['role']
+  ): Promise<{
+    effective: EffectiveSubscriptionState;
+    rawSubscriptionRow: RawSubscriptionRow | null;
+    unlockedReportOpportunityIds: string[];
+  }> {
+    const [{ data: subRow }, { data: paymentRows }] = await Promise.all([
+      client
+        .from('subscriptions')
+        .select(
+          'id, plan_code, status, provider, provider_subscription_code, current_period_start, current_period_end, cancel_at_period_end, canceled_at'
+        )
+        .eq('user_id', userId)
+        .order('created_at', { ascending: false })
+        .limit(1)
+        .maybeSingle(),
+      client
+        .from('payment_records')
+        .select('purpose, opportunity_id, status, metadata, paid_at, created_at')
+        .eq('user_id', userId)
+        .eq('status', 'succeeded')
+        .order('created_at', { ascending: false }),
+    ]);
+
+    const succeededPayments = paymentRows ?? [];
+    const latestSubPayment = succeededPayments.find((p) => p.purpose === 'subscription');
+    const latestMeta =
+      latestSubPayment?.metadata && typeof latestSubPayment.metadata === 'object'
+        ? (latestSubPayment.metadata as Record<string, unknown>)
+        : null;
+    const latestPaymentItemId =
+      typeof latestMeta?.item_id === 'string' ? latestMeta.item_id : null;
+
+    // Purchased Premium Opportunity Reports stay unlocked permanently for the buyer
+    // independent of monthly subscription expiration.
+    const unlockedReportOpportunityIds = Array.from(
+      new Set(
+        succeededPayments
+          .filter((p) => p.purpose === 'premium_report' && typeof p.opportunity_id === 'string')
+          .map((p) => p.opportunity_id as string)
+      )
+    );
+
+    const rawSubscriptionRow = (subRow as RawSubscriptionRow | null) ?? null;
+    const effective = resolveEffectiveSubscription({
+      subscriptionRow: rawSubscriptionRow,
+      latestPaymentItemId,
+      userRole: role,
+    });
+
+    return { effective, rawSubscriptionRow, unlockedReportOpportunityIds };
+  }
 
   app.post(
     '/api/opportunities',
@@ -510,11 +591,56 @@ export function createApiApp(): express.Express {
         });
       }
 
-      const adminClient = getSupabaseAdminClient();
+      const adminClient = resolveAdminClient();
       if (!adminClient) {
         return res.status(503).json({
           error: 'Database submission service is not configured on the server.',
         });
+      }
+
+      // Enforce Opportunity Owner publishing limits on the backend (Admin exempt).
+      // Counts active/in-progress listings only (excludes archived and rejected).
+      if (req.authUser!.role !== 'admin') {
+        const [{ effective }, { count: activeCount, error: countError }] = await Promise.all([
+          loadUserSubscriptionAndReports(adminClient, req.authUser!.id, req.authUser!.role),
+          adminClient
+            .from('opportunities')
+            .select('id', { count: 'exact', head: true })
+            .eq('owner_id', req.authUser!.id)
+            .in('status', ['published', 'pending_review', 'needs_info', 'draft']),
+        ]);
+
+        if (countError) {
+          return res.status(500).json({
+            error: 'Unable to verify your Opportunity Owner publishing quota right now.',
+          });
+        }
+
+        const used = activeCount ?? 0;
+        const limit = effective.limits.maxPublishedOpportunities;
+
+        if (limit <= 0) {
+          return res.status(403).json({
+            error:
+              'An active Opportunity Owner subscription (Owner Starter, Growth, or Enterprise) is required to publish opportunities. Open Billing & Plan or Pricing to subscribe.',
+            code: 'SUBSCRIPTION_REQUIRED',
+            limit: 0,
+            used,
+            upgradeUrl: '/pricing?tab=owner',
+          });
+        }
+
+        if (used >= limit) {
+          return res.status(403).json({
+            error: `Your ${effective.planLabel} plan allows up to ${limit} active published ${
+              limit === 1 ? 'opportunity' : 'opportunities'
+            }. Upgrade your Opportunity Owner plan to publish additional listings.`,
+            code: 'PLAN_LIMIT_REACHED',
+            limit,
+            used,
+            upgradeUrl: '/pricing?tab=owner',
+          });
+        }
       }
 
       const input = parsed.data;
@@ -571,6 +697,199 @@ export function createApiApp(): express.Express {
   );
 
   // --------------------------------------------------------------------------
+  // INVESTOR PLAN-ENFORCED WORKSPACE ENDPOINTS (Saved Watchlist & Express Interest)
+  // --------------------------------------------------------------------------
+  app.post(
+    '/api/investor/saved-opportunities',
+    requireAuth,
+    requireActiveAccount,
+    async (req: AuthenticatedRequest, res) => {
+      res.setHeader('Cache-Control', 'no-store');
+      const { opportunityId } = (req.body ?? {}) as { opportunityId?: string };
+      if (!opportunityId || !UUID_PATTERN.test(opportunityId)) {
+        return res.status(400).json({ error: 'A valid opportunity identifier is required.' });
+      }
+
+      const { data: existing } = await req.userSupabase!
+        .from('saved_opportunities')
+        .select('opportunity_id')
+        .eq('user_id', req.authUser!.id)
+        .eq('opportunity_id', opportunityId)
+        .maybeSingle();
+
+      if (existing) {
+        return res.json({ saved: true, opportunityId });
+      }
+
+      const [{ effective }, { count: savedCount, error: countErr }] = await Promise.all([
+        loadUserSubscriptionAndReports(req.userSupabase!, req.authUser!.id, req.authUser!.role),
+        req.userSupabase!
+          .from('saved_opportunities')
+          .select('opportunity_id', { count: 'exact', head: true })
+          .eq('user_id', req.authUser!.id),
+      ]);
+
+      if (countErr) {
+        return res.status(500).json({ error: 'Unable to check your saved opportunities quota.' });
+      }
+
+      const used = savedCount ?? 0;
+      const limit = effective.limits.maxSavedOpportunities;
+      if (used >= limit) {
+        return res.status(403).json({
+          error: `Your ${effective.planLabel} plan allows up to ${limit} saved opportunities. Upgrade your subscription in Pricing or Billing & Plan to save more.`,
+          code: 'PLAN_LIMIT_REACHED',
+          limit,
+          used,
+          upgradeUrl: '/pricing?tab=investor',
+        });
+      }
+
+      // Verify target opportunity exists and is visible/published under caller RLS BEFORE
+      // inserting via service_role so callers cannot save or probe private/draft opportunity UUIDs.
+      const { data: targetOpportunity, error: oppLookupErr } = await req.userSupabase!
+        .from('opportunities')
+        .select('id, status')
+        .eq('id', opportunityId)
+        .maybeSingle();
+
+      if (oppLookupErr) {
+        return res.status(500).json({ error: 'Unable to verify the target opportunity.' });
+      }
+      if (!targetOpportunity || targetOpportunity.status !== 'published') {
+        return res.status(404).json({ error: 'Opportunity not found or not available to save.' });
+      }
+
+      // Use the service-role client after verifying JWT identity, active account, target visibility,
+      // and saved-listing quota so a future approved DB migration revoking direct INSERT stays seamless.
+      const writeClient = resolveAdminClient() ?? req.userSupabase!;
+      const { error: insertErr } = await writeClient.from('saved_opportunities').insert({
+        user_id: req.authUser!.id,
+        opportunity_id: opportunityId,
+      });
+
+      if (insertErr) {
+        return res.status(500).json({ error: 'Unable to save this opportunity right now.' });
+      }
+
+      return res.status(201).json({ saved: true, opportunityId, used: used + 1, limit });
+    }
+  );
+
+  app.delete(
+    '/api/investor/saved-opportunities/:opportunityId',
+    requireAuth,
+    requireActiveAccount,
+    async (req: AuthenticatedRequest, res) => {
+      res.setHeader('Cache-Control', 'no-store');
+      const { opportunityId } = req.params;
+      if (!opportunityId || !UUID_PATTERN.test(opportunityId)) {
+        return res.status(400).json({ error: 'A valid opportunity identifier is required.' });
+      }
+
+      const { error } = await req.userSupabase!
+        .from('saved_opportunities')
+        .delete()
+        .eq('user_id', req.authUser!.id)
+        .eq('opportunity_id', opportunityId);
+
+      if (error) {
+        return res.status(500).json({ error: 'Unable to remove this saved opportunity.' });
+      }
+
+      return res.json({ saved: false, opportunityId });
+    }
+  );
+
+  const expressInterestBodySchema = z.object({
+    opportunityId: z.string().regex(UUID_PATTERN, 'A valid opportunity identifier is required.'),
+    ticketSize: z.string().trim().min(1, 'Indicative commitment is required.').max(120),
+    message: z
+      .string()
+      .trim()
+      .min(10, 'Introduction note must be at least 10 characters.')
+      .max(3000),
+  });
+
+  app.post(
+    '/api/investor/interest-requests',
+    requireAuth,
+    requireActiveAccount,
+    requireRole('investor', 'admin'),
+    async (req: AuthenticatedRequest, res) => {
+      res.setHeader('Cache-Control', 'no-store');
+      const parsed = expressInterestBodySchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        return res.status(400).json({
+          error: parsed.error.issues[0]?.message || 'Please check your interest request details.',
+        });
+      }
+
+      if (req.authUser!.role !== 'admin') {
+        const { effective } = await loadUserSubscriptionAndReports(
+          req.userSupabase!,
+          req.authUser!.id,
+          req.authUser!.role
+        );
+        if (!effective.limits.canExpressInterest) {
+          return res.status(403).json({
+            error:
+              'An active Investor Premium (₦25,000/month) or Investor Enterprise (₦100,000/month) subscription is required to submit Express Interest requests.',
+            code: 'SUBSCRIPTION_REQUIRED',
+            upgradeUrl: '/pricing?tab=investor',
+          });
+        }
+      }
+
+      const { opportunityId, ticketSize, message } = parsed.data;
+      const { data: targetOpportunity, error: oppLookupError } = await req.userSupabase!
+        .from('opportunities')
+        .select('id, owner_id, status')
+        .eq('id', opportunityId)
+        .maybeSingle();
+
+      if (oppLookupError) {
+        return res.status(500).json({ error: 'Unable to verify the target opportunity.' });
+      }
+      if (!targetOpportunity || targetOpportunity.status !== 'published') {
+        return res.status(404).json({ error: 'Target opportunity not found or no longer available.' });
+      }
+      if (targetOpportunity.owner_id === req.authUser!.id) {
+        return res.status(400).json({ error: 'You cannot express interest in your own opportunity.' });
+      }
+
+      // Use the service-role client after verifying JWT identity, role, paid subscription, and
+      // target opportunity visibility so a future DB migration revoking direct INSERT stays seamless.
+      const writeClient = resolveAdminClient() ?? req.userSupabase!;
+      const { data, error } = await writeClient
+        .from('interest_requests')
+        .insert({
+          opportunity_id: opportunityId,
+          investor_id: req.authUser!.id,
+          owner_id: targetOpportunity.owner_id,
+          indicative_ticket_range: ticketSize,
+          intro_message: message,
+          status: 'pending',
+        })
+        .select('id, opportunity_id, status, created_at')
+        .single();
+
+      if (error || !data) {
+        return res.status(500).json({
+          error: error?.message || 'Unable to submit your interest request right now.',
+        });
+      }
+
+      return res.status(201).json({
+        id: data.id,
+        opportunityId: data.opportunity_id,
+        status: data.status,
+        createdAt: data.created_at,
+      });
+    }
+  );
+
+  // --------------------------------------------------------------------------
   // PAYSTACK PAYMENT ENDPOINTS (Test Mode Enforced; Server-Side Verification)
   // --------------------------------------------------------------------------
   app.get('/api/payments/status', (_req, res) => {
@@ -587,37 +906,197 @@ export function createApiApp(): express.Express {
   });
 
   app.get('/api/payments/subscription', requireAuth, requireActiveAccount, async (req: AuthenticatedRequest, res) => {
-    const { data, error } = await req.userSupabase!
-      .from('subscriptions')
-      .select('id, plan_code, status, provider, current_period_start, current_period_end, cancel_at_period_end')
-      .eq('user_id', req.authUser!.id)
-      .order('created_at', { ascending: false })
-      .limit(1)
-      .maybeSingle();
+    res.setHeader('Cache-Control', 'no-store');
+    try {
+      const { effective, unlockedReportOpportunityIds } = await loadUserSubscriptionAndReports(
+        req.userSupabase!,
+        req.authUser!.id,
+        req.authUser!.role
+      );
 
-    if (error) {
+      return res.json({
+        subscription: effective.subscription,
+        entitlements: {
+          planId: effective.planId,
+          planLabel: effective.planLabel,
+          isActiveSubscription: effective.isActive,
+          isExpired: effective.isExpired,
+          limits: effective.limits,
+          unlockedReportOpportunityIds,
+        },
+      });
+    } catch {
       return res.status(500).json({ error: 'Unable to load subscription status.' });
     }
-
-    return res.json({
-      subscription: data
-        ? {
-            id: data.id,
-            planCode: data.plan_code,
-            status: data.status,
-            provider: data.provider,
-            currentPeriodStart: data.current_period_start,
-            currentPeriodEnd: data.current_period_end,
-            cancelAtPeriodEnd: data.cancel_at_period_end,
-          }
-        : null,
-    });
   });
 
+  // --------------------------------------------------------------------------
+  // SERVER-ENFORCED PREMIUM OPPORTUNITY REPORT ACCESS ENDPOINT
+  // Unpaid users are denied (403); buyers retain permanent access even after subscription expiry.
+  // --------------------------------------------------------------------------
+  app.get(
+    '/api/opportunities/:opportunityId/premium-report',
+    requireAuth,
+    requireActiveAccount,
+    async (req: AuthenticatedRequest, res) => {
+      res.setHeader('Cache-Control', 'no-store');
+      const { opportunityId } = req.params;
+      if (!opportunityId || !UUID_PATTERN.test(opportunityId)) {
+        return res.status(400).json({ error: 'A valid opportunity identifier is required.' });
+      }
+
+      const isAdmin = req.authUser!.role === 'admin';
+      const { unlockedReportOpportunityIds } = await loadUserSubscriptionAndReports(
+        req.userSupabase!,
+        req.authUser!.id,
+        req.authUser!.role
+      );
+
+      if (!isAdmin && !unlockedReportOpportunityIds.includes(opportunityId)) {
+        return res.status(403).json({
+          error:
+            'Premium Opportunity Report access requires a verified ₦15,000 one-time purchase for this specific opportunity.',
+          code: 'PREMIUM_REPORT_LOCKED',
+          priceMinor: PAYSTACK_CATALOG.premium_report.amountMinor,
+          currency: PAYSTACK_CATALOG.premium_report.currency,
+        });
+      }
+
+      // Read premium analysis fields via the service-role client AFTER explicit payment/admin
+      // authorization above, preparing for a future DB migration that revokes column-level SELECT
+      // on investment_thesis and risk_considerations from direct authenticated PostgREST callers.
+      const reportReadClient = resolveAdminClient() ?? req.userSupabase!;
+      const [{ data: opp, error: oppErr }, { data: analysis }, { data: receipt }] = await Promise.all([
+        req.userSupabase!
+          .from('opportunities')
+          .select(
+            'id, title, category, sector, location, stage, short_description, full_description, background, goals_and_requirements, funding_target_label, key_metrics, milestones'
+          )
+          .eq('id', opportunityId)
+          .maybeSingle(),
+        reportReadClient
+          .from('opportunity_ai_analyses')
+          .select(
+            'summary, suggested_category, missing_information, review_questions, investment_thesis, risk_considerations, created_at'
+          )
+          .eq('opportunity_id', opportunityId)
+          .eq('is_latest', true)
+          .maybeSingle(),
+        req.userSupabase!
+          .from('payment_records')
+          .select('provider_reference, paid_at, amount_minor, currency')
+          .eq('user_id', req.authUser!.id)
+          .eq('opportunity_id', opportunityId)
+          .eq('purpose', 'premium_report')
+          .eq('status', 'succeeded')
+          .order('paid_at', { ascending: false })
+          .limit(1)
+          .maybeSingle(),
+      ]);
+
+      if (oppErr || !opp) {
+        return res.status(404).json({ error: 'Opportunity not found or inaccessible.' });
+      }
+
+      return res.json({
+        opportunityId: opp.id,
+        title: opp.title,
+        unlocked: true,
+        permanentAccess: true,
+        paymentReference: receipt?.provider_reference ?? null,
+        unlockedAt: receipt?.paid_at ?? null,
+        executiveSummary:
+          analysis?.summary ||
+          `Structured due-diligence summary for ${opp.title} (${opp.sector}, ${opp.stage}).`,
+        investmentThesis:
+          analysis?.investment_thesis ||
+          `${opp.title} targets ${opp.funding_target_label || 'growth capital'} in ${opp.sector} (${opp.location}) at the ${opp.stage} stage.`,
+        riskConsiderations: Array.isArray(analysis?.risk_considerations)
+          ? analysis.risk_considerations
+          : [
+              'Verify independent financial statements, unit economics, and regulatory clearances during direct owner diligence.',
+            ],
+        missingInformation: Array.isArray(analysis?.missing_information)
+          ? analysis.missing_information
+          : ['Audited financial statements', 'Capital deployment milestones'],
+        reviewQuestions: Array.isArray(analysis?.review_questions)
+          ? analysis.review_questions
+          : ['What are the key revenue and execution milestones over the next 12 months?'],
+        keyMetrics: Array.isArray(opp.key_metrics) ? opp.key_metrics : [],
+        milestones: Array.isArray(opp.milestones) ? opp.milestones : [],
+        analysisDate: analysis?.created_at ?? null,
+        disclaimer:
+          'This Premium Opportunity Report provides structured informational evaluation only and does not constitute financial, legal, or investment advice.',
+      });
+    }
+  );
+
+  app.post(
+    '/api/payments/subscription/cancel',
+    requireAuth,
+    requireActiveAccount,
+    async (req: AuthenticatedRequest, res) => {
+      res.setHeader('Cache-Control', 'no-store');
+      const adminClient = resolveAdminClient();
+      if (!adminClient) {
+        return res.status(503).json({
+          error: 'Subscription management service is not configured on the server.',
+        });
+      }
+
+      const { effective, rawSubscriptionRow: latestSub } = await loadUserSubscriptionAndReports(
+        adminClient,
+        req.authUser!.id,
+        req.authUser!.role
+      );
+
+      if (!latestSub || !effective.isActive) {
+        return res.status(404).json({
+          error: 'No active subscription was found to cancel on your account.',
+        });
+      }
+
+      if (latestSub.cancel_at_period_end) {
+        return res.json({
+          cancelled: true,
+          cancelAtPeriodEnd: true,
+          currentPeriodEnd: latestSub.current_period_end,
+          message:
+            'Cancellation is already scheduled for the end of your current 30-day billing period. Your paid features remain active until then.',
+        });
+      }
+
+      const nowIso = new Date().toISOString();
+      const { error: updateErr } = await adminClient
+        .from('subscriptions')
+        .update({
+          cancel_at_period_end: true,
+          canceled_at: nowIso,
+        })
+        .eq('id', latestSub.id)
+        .eq('user_id', req.authUser!.id);
+
+      if (updateErr) {
+        return res.status(500).json({ error: 'Unable to schedule subscription cancellation right now.' });
+      }
+
+      return res.json({
+        cancelled: true,
+        cancelAtPeriodEnd: true,
+        currentPeriodEnd: latestSub.current_period_end,
+        message:
+          'Cancellation scheduled for the end of your current 30-day billing period. Your paid features remain active until then, and no automatic renewal will occur.',
+      });
+    }
+  );
+
   app.get('/api/payments/history', requireAuth, requireActiveAccount, async (req: AuthenticatedRequest, res) => {
+    res.setHeader('Cache-Control', 'no-store');
     const { data, error } = await req.userSupabase!
       .from('payment_records')
-      .select('id, provider, purpose, provider_reference, amount_minor, currency, status, opportunity_id, paid_at, created_at')
+      .select(
+        'id, provider, purpose, provider_reference, amount_minor, currency, status, opportunity_id, metadata, paid_at, created_at'
+      )
       .eq('user_id', req.authUser!.id)
       .order('created_at', { ascending: false });
 
@@ -626,22 +1105,41 @@ export function createApiApp(): express.Express {
     }
 
     return res.json({
-      records: (data ?? []).map((row) => ({
-        id: row.id,
-        provider: row.provider,
-        purpose: row.purpose,
-        providerReference: row.provider_reference,
-        amountMinor: row.amount_minor,
-        currency: row.currency,
-        status: row.status,
-        opportunityId: row.opportunity_id,
-        paidAt: row.paid_at,
-        createdAt: row.created_at,
-      })),
+      records: (data ?? []).map((row) => {
+        const meta =
+          row.metadata && typeof row.metadata === 'object'
+            ? (row.metadata as Record<string, unknown>)
+            : null;
+        const rawItemId =
+          typeof meta?.item_id === 'string' && meta.item_id in PAYSTACK_CATALOG
+            ? (meta.item_id as PaystackCatalogItemId)
+            : null;
+        const catalogLabel = rawItemId ? PAYSTACK_CATALOG[rawItemId].label : undefined;
+
+        return {
+          id: row.id,
+          provider: row.provider,
+          purpose: row.purpose,
+          itemId: rawItemId,
+          itemLabel:
+            catalogLabel ??
+            (row.purpose === 'premium_report'
+              ? 'Premium Opportunity Report'
+              : 'OpportunityScout Subscription'),
+          providerReference: row.provider_reference,
+          amountMinor: row.amount_minor,
+          currency: row.currency,
+          status: row.status,
+          opportunityId: row.opportunity_id,
+          paidAt: row.paid_at,
+          createdAt: row.created_at,
+        };
+      }),
     });
   });
 
   app.post('/api/payments/paystack/initialize', requireAuth, requireActiveAccount, async (req: AuthenticatedRequest, res) => {
+    res.setHeader('Cache-Control', 'no-store');
     const { itemId, opportunityId } = (req.body ?? {}) as {
       itemId?: string;
       opportunityId?: string;
@@ -651,9 +1149,36 @@ export function createApiApp(): express.Express {
       return res.status(400).json({ error: 'Select a valid Paystack subscription tier or premium report.' });
     }
 
-    if (itemId === 'premium_report') {
+    const typedItemId = itemId as PaystackCatalogItemId;
+
+    // Server-side role matching & Premium Opportunity Report active-subscription eligibility gate
+    const { effective, unlockedReportOpportunityIds } = await loadUserSubscriptionAndReports(
+      req.userSupabase!,
+      req.authUser!.id,
+      req.authUser!.role
+    );
+    const eligibility = checkCatalogItemEligibility({
+      role: req.authUser!.role,
+      itemId: typedItemId,
+      effectiveSubscription: effective,
+    });
+    if (!eligibility.ok) {
+      return res.status(eligibility.status).json({
+        error: eligibility.error,
+        code: eligibility.code,
+      });
+    }
+
+    if (typedItemId === 'premium_report') {
       if (!opportunityId || !UUID_PATTERN.test(opportunityId)) {
         return res.status(400).json({ error: 'A valid opportunity identifier is required for a premium report.' });
+      }
+      if (unlockedReportOpportunityIds.includes(opportunityId)) {
+        return res.status(409).json({
+          error:
+            'You have already unlocked the Premium Opportunity Report for this listing. Open the opportunity page to view it anytime.',
+          code: 'REPORT_ALREADY_UNLOCKED',
+        });
       }
       const { data: opp, error: oppErr } = await req.userSupabase!
         .from('opportunities')
@@ -671,10 +1196,10 @@ export function createApiApp(): express.Express {
     const result = await initializePaystackTransaction({
       userId: req.authUser!.id,
       email: req.authUser!.email,
-      itemId: itemId as PaystackCatalogItemId,
+      itemId: typedItemId,
       opportunityId: opportunityId ?? null,
       callbackUrl: `${appUrl}/pricing`,
-      adminSupabase: getSupabaseAdminClient(),
+      adminSupabase: resolveAdminClient(),
     });
 
     if ('error' in result) {
@@ -705,8 +1230,9 @@ export function createApiApp(): express.Express {
     const reconciled = await reconcileVerifiedPaystackTransaction({
       transaction: verifyResult.transaction,
       expectedUserId: req.authUser!.id,
+      expectedUserRole: req.authUser!.role,
       mode: verifyResult.mode,
-      adminSupabase: getSupabaseAdminClient(),
+      adminSupabase: resolveAdminClient(),
     });
 
     if ('error' in reconciled) {
@@ -720,7 +1246,7 @@ export function createApiApp(): express.Express {
   });
 
   // Paystack webhook handler — HMAC-SHA512 raw-body signature verification with idempotent reconciliation.
-  // Intentionally gated by PAYSTACK_WEBHOOK_ENABLED="true" until webhooks are enabled for the environment.
+  // Intentionally gated by PAYSTACK_WEBHOOK_ENABLED="true" until enabled for staging validation.
   app.post('/api/payments/paystack/webhook', async (req, res) => {
     if (!isPaystackWebhookEnabled()) {
       return res.status(503).json({
@@ -728,11 +1254,16 @@ export function createApiApp(): express.Express {
       });
     }
 
+    const webhookSecretResult = resolvePaystackWebhookSecret();
+    if ('error' in webhookSecretResult) {
+      return res.status(webhookSecretResult.status).json({ error: webhookSecretResult.error });
+    }
+
     const rawBody = (req as express.Request & { rawBody?: Buffer }).rawBody;
     const signature = req.headers['x-paystack-signature'];
     const sigValue = Array.isArray(signature) ? signature[0] : signature;
 
-    if (!rawBody || !verifyPaystackWebhookSignature(rawBody, sigValue)) {
+    if (!rawBody || !verifyPaystackWebhookSignature(rawBody, sigValue, webhookSecretResult.secret)) {
       return res.status(401).json({ error: 'Invalid Paystack webhook signature.' });
     }
 
@@ -748,6 +1279,19 @@ export function createApiApp(): express.Express {
       event.data.metadata?.user_id &&
       UUID_PATTERN.test(event.data.metadata.user_id)
     ) {
+      const adminClient = resolveAdminClient();
+      let expectedUserRole: NonNullable<AuthenticatedRequest['authUser']>['role'] | undefined;
+      if (adminClient) {
+        const { data: userProfile } = await adminClient
+          .from('profiles')
+          .select('role')
+          .eq('id', event.data.metadata.user_id)
+          .maybeSingle();
+        if (userProfile?.role) {
+          expectedUserRole = userProfile.role as NonNullable<AuthenticatedRequest['authUser']>['role'];
+        }
+      }
+
       const normalizedTx: PaystackVerifiedTransaction = {
         ...event.data,
         status: event.event === 'charge.failed' ? 'failed' : event.data.status,
@@ -755,13 +1299,16 @@ export function createApiApp(): express.Express {
       const reconciled = await reconcileVerifiedPaystackTransaction({
         transaction: normalizedTx,
         expectedUserId: event.data.metadata.user_id,
-        mode: getPaystackMode(),
+        expectedUserRole,
+        mode: webhookSecretResult.mode,
         webhookEventId: event.data.id ? `paystack_${event.data.id}` : `paystack_ref_${event.data.reference}`,
-        adminSupabase: getSupabaseAdminClient(),
+        adminSupabase: adminClient,
       });
 
       if ('error' in reconciled) {
-        return res.status(400).json({ error: reconciled.error });
+        // Propagate the actual HTTP status (e.g., 503 on transient DB activation failures so
+        // Paystack automatically retries the webhook without losing the payment).
+        return res.status(reconciled.status).json({ error: reconciled.error });
       }
     }
 

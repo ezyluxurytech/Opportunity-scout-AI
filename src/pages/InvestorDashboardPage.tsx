@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { IMAGES } from '../data/seed';
-import { AccountRole, InterestRequest, Opportunity, UserProfile } from '../types';
+import { AccountRole, InterestRequest, Opportunity, UserNotification, UserProfile } from '../types';
 import { ROUTES } from '../lib/constants';
 import { requestInvestorMatchRationale } from '../services/ai';
 import { DashboardSidebar, SidebarNavItem } from '../components/DashboardSidebar';
@@ -10,25 +10,35 @@ import { ProfileSettingsPanel, ProfileUpdatePayload } from '../components/Profil
 import { isLiveSupabaseEnabled } from '../lib/supabase/client';
 import {
   BillingHistoryRecord,
+  cancelCurrentSubscription,
   fetchBillingHistory,
-  fetchCurrentSubscription,
   fetchPaystackCatalog,
+  fetchSubscriptionWithEntitlements,
   formatPaystackAmount,
   initializePaystackCheckout,
   PaystackCatalogItem,
   PaystackCatalogItemId,
   SubscriptionSummary,
+  UserEntitlements,
 } from '../services/payments';
+import {
+  INVESTOR_PLANS,
+  PAYMENT_VS_INVESTMENT_DISCLAIMER,
+  PREMIUM_REPORT_DEFINITION,
+} from '../lib/plans';
 
 interface InvestorDashboardPageProps {
   user: UserProfile;
   opportunities: Opportunity[];
   savedIds: string[];
   interestRequests: InterestRequest[];
+  notifications?: UserNotification[];
+  entitlements?: UserEntitlements | null;
   darkMode: boolean;
   onToggleDarkMode: () => void;
   onUpdatePreferences: (sectors: string[]) => void;
   onToggleSave: (id: string) => void;
+  onMarkNotificationRead?: (id: string) => void;
   onUpdateProfile: (updates: ProfileUpdatePayload) => Promise<void>;
   onUploadAvatar: (file: File) => Promise<string>;
   onSwitchRole: (role: AccountRole) => void;
@@ -40,10 +50,13 @@ export const InvestorDashboardPage: React.FC<InvestorDashboardPageProps> = ({
   opportunities,
   savedIds,
   interestRequests,
+  notifications = [],
+  entitlements: initialEntitlements = null,
   darkMode,
   onToggleDarkMode,
   onUpdatePreferences,
   onToggleSave,
+  onMarkNotificationRead,
   onUpdateProfile,
   onUploadAvatar,
   onSwitchRole,
@@ -59,11 +72,18 @@ export const InvestorDashboardPage: React.FC<InvestorDashboardPageProps> = ({
 
   // Paystack Billing & Subscription state
   const [subscription, setSubscription] = useState<SubscriptionSummary | null>(null);
+  const [entitlements, setEntitlements] = useState<UserEntitlements | null>(initialEntitlements);
   const [billingHistory, setBillingHistory] = useState<BillingHistoryRecord[]>([]);
   const [paystackCatalog, setPaystackCatalog] = useState<PaystackCatalogItem[]>([]);
   const [billingLoading, setBillingLoading] = useState(false);
   const [billingError, setBillingError] = useState<string | null>(null);
+  const [billingNotice, setBillingNotice] = useState<string | null>(null);
   const [checkoutItemId, setCheckoutItemId] = useState<PaystackCatalogItemId | null>(null);
+  const [cancellingSub, setCancellingSub] = useState(false);
+
+  useEffect(() => {
+    setEntitlements(initialEntitlements);
+  }, [initialEntitlements]);
 
   useEffect(() => {
     if (activeNav !== 'billing') return;
@@ -72,13 +92,18 @@ export const InvestorDashboardPage: React.FC<InvestorDashboardPageProps> = ({
     setBillingError(null);
     void Promise.all([
       fetchPaystackCatalog(),
-      isLiveSupabaseEnabled() ? fetchCurrentSubscription() : Promise.resolve(null),
+      isLiveSupabaseEnabled()
+        ? fetchSubscriptionWithEntitlements()
+        : Promise.resolve({ subscription: null, entitlements: null }),
       isLiveSupabaseEnabled() ? fetchBillingHistory() : Promise.resolve([]),
     ])
-      .then(([cat, sub, hist]) => {
+      .then(([cat, subData, hist]) => {
         if (!active) return;
         setPaystackCatalog(cat.items);
-        setSubscription(sub);
+        setSubscription(subData.subscription);
+        if (subData.entitlements) {
+          setEntitlements(subData.entitlements);
+        }
         setBillingHistory(hist);
       })
       .catch((err: unknown) => {
@@ -95,8 +120,9 @@ export const InvestorDashboardPage: React.FC<InvestorDashboardPageProps> = ({
 
   const handlePaystackUpgrade = async (itemId: PaystackCatalogItemId) => {
     setBillingError(null);
+    setBillingNotice(null);
     if (!isLiveSupabaseEnabled()) {
-      navigate(ROUTES.pricing);
+      navigate(`${ROUTES.pricing}?tab=investor`);
       return;
     }
     setCheckoutItemId(itemId);
@@ -106,6 +132,26 @@ export const InvestorDashboardPage: React.FC<InvestorDashboardPageProps> = ({
     } catch (err: unknown) {
       setBillingError(err instanceof Error ? err.message : 'Unable to initialize Paystack checkout.');
       setCheckoutItemId(null);
+    }
+  };
+
+  const handleCancelSubscription = async () => {
+    if (cancellingSub) return;
+    setBillingError(null);
+    setBillingNotice(null);
+    setCancellingSub(true);
+    try {
+      const res = await cancelCurrentSubscription();
+      setBillingNotice(res.message);
+      setSubscription((prev) =>
+        prev ? { ...prev, cancelAtPeriodEnd: true } : prev
+      );
+    } catch (err: unknown) {
+      setBillingError(
+        err instanceof Error ? err.message : 'Unable to cancel subscription right now.'
+      );
+    } finally {
+      setCancellingSub(false);
     }
   };
 
@@ -122,12 +168,19 @@ export const InvestorDashboardPage: React.FC<InvestorDashboardPageProps> = ({
     [opportunities, savedIds]
   );
 
+  const unreadNotificationsCount = notifications.filter((n) => !n.isRead).length;
+  const matchedOpportunities = useMemo(
+    () => opportunities.filter((o) => user.focusSectors.includes(o.sector)),
+    [opportunities, user.focusSectors]
+  );
+
   const navItems: SidebarNavItem[] = [
     { id: 'overview', label: 'Overview', icon: 'dashboard' },
     { id: 'discover', label: 'Discover Opportunities', icon: 'travel_explore' },
     { id: 'ai-recommendations', label: 'Matched Opportunities', icon: 'recommend' },
     { id: 'saved', label: 'Saved Opportunities', icon: 'bookmark', badge: savedIds.length },
     { id: 'requests', label: 'My Interest Requests', icon: 'outgoing_mail', badge: interestRequests.length },
+    { id: 'notifications', label: 'Notifications', icon: 'notifications', badge: unreadNotificationsCount },
     { id: 'connections', label: 'Connections', icon: 'handshake' },
     { id: 'messages', label: 'Messages', icon: 'chat' },
     { id: 'tracking', label: 'Opportunity Tracking', icon: 'monitoring' },
@@ -332,10 +385,32 @@ export const InvestorDashboardPage: React.FC<InvestorDashboardPageProps> = ({
               {isMatching ? 'Updating...' : 'Refresh Recommendations'}
             </button>
           </div>
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-            {opportunities
-              .filter((o) => user.focusSectors.includes(o.sector))
-              .map((opp) => (
+          {matchedOpportunities.length === 0 ? (
+            <div className="bg-light-surface-container-lowest dark:bg-dark-surface-container border border-light-outline-variant rounded-md p-10 text-center flex flex-col items-center gap-3">
+              <p className="text-title-md">No opportunities match your current focus sectors yet</p>
+              <p className="text-body-sm text-light-on-surface-variant max-w-md">
+                Update your Investment Preferences or explore the full directory to browse all sectors.
+              </p>
+              <div className="flex flex-wrap items-center justify-center gap-3">
+                <button
+                  type="button"
+                  onClick={() => setActiveNav('preferences')}
+                  className="px-4 py-2 rounded border border-light-outline-variant text-label-lg cursor-pointer"
+                >
+                  Update Preferences
+                </button>
+                <button
+                  type="button"
+                  onClick={() => navigate(ROUTES.discover)}
+                  className="px-4 py-2 rounded bg-light-primary text-light-on-primary text-label-lg cursor-pointer"
+                >
+                  Explore Directory
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+              {matchedOpportunities.map((opp) => (
                 <article
                   key={opp.id}
                   className="bg-light-surface-container-lowest dark:bg-dark-surface-container border border-light-outline-variant rounded-md p-5 flex flex-col justify-between gap-4"
@@ -365,7 +440,8 @@ export const InvestorDashboardPage: React.FC<InvestorDashboardPageProps> = ({
                   </div>
                 </article>
               ))}
-          </div>
+            </div>
+          )}
         </section>
       )}
 
@@ -373,7 +449,7 @@ export const InvestorDashboardPage: React.FC<InvestorDashboardPageProps> = ({
         <section className="flex flex-col gap-5">
           <h1 className="font-headline text-headline-lg">Saved Opportunities</h1>
           {savedOpportunities.length === 0 ? (
-            <div className="bg-light-surface-container-lowest border border-light-outline-variant rounded-md p-10 text-center flex flex-col items-center gap-3">
+            <div className="bg-light-surface-container-lowest dark:bg-dark-surface-container border border-light-outline-variant rounded-md p-10 text-center flex flex-col items-center gap-3">
               <p className="text-title-md">No saved opportunities yet</p>
               <button
                 type="button"
@@ -425,38 +501,112 @@ export const InvestorDashboardPage: React.FC<InvestorDashboardPageProps> = ({
           <h1 className="font-headline text-headline-lg">
             {activeNav === 'requests' ? 'My Interest Requests' : 'Opportunity Tracking'}
           </h1>
-          <div className="bg-light-surface-container-lowest dark:bg-dark-surface-container border border-light-outline-variant rounded-md divide-y divide-light-outline-variant">
-            {interestRequests.map((req) => (
-              <div key={req.id} className="p-5 flex flex-wrap items-center justify-between gap-4">
-                <div>
-                  <p className="text-title-md">{req.opportunityTitle}</p>
-                  <p className="text-body-sm text-light-on-surface-variant">
-                    Owner: {req.ownerName} · Ticket: <span className="font-mono tabular-nums">{req.ticketSize}</span> · {req.createdAt}
-                  </p>
+          {interestRequests.length === 0 ? (
+            <div className="bg-light-surface-container-lowest dark:bg-dark-surface-container border border-light-outline-variant rounded-md p-10 text-center flex flex-col items-center gap-3">
+              <p className="text-title-md">No interest requests submitted yet</p>
+              <p className="text-body-sm text-light-on-surface-variant max-w-md">
+                Explore published listings and click Express Interest on an opportunity to request a direct owner connection.
+              </p>
+              <button
+                type="button"
+                onClick={() => navigate(ROUTES.discover)}
+                className="px-5 py-2.5 rounded bg-light-primary text-light-on-primary text-label-lg cursor-pointer"
+              >
+                Explore Opportunities
+              </button>
+            </div>
+          ) : (
+            <div className="bg-light-surface-container-lowest dark:bg-dark-surface-container border border-light-outline-variant rounded-md divide-y divide-light-outline-variant">
+              {interestRequests.map((req) => (
+                <div key={req.id} className="p-5 flex flex-wrap items-center justify-between gap-4">
+                  <div>
+                    <p className="text-title-md">{req.opportunityTitle}</p>
+                    <p className="text-body-sm text-light-on-surface-variant">
+                      Owner: {req.ownerName} · Ticket: <span className="font-mono tabular-nums">{req.ticketSize}</span> · {req.createdAt}
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-3">
+                    <span
+                      className={`font-semibold text-label-md ${
+                        req.status === 'Accepted'
+                          ? 'text-success'
+                          : req.status === 'Pending'
+                          ? 'text-warning'
+                          : 'text-light-outline'
+                      }`}
+                    >
+                      {req.status}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => navigate(ROUTES.opportunityDetails(req.opportunityId))}
+                      className="px-4 py-2 rounded border border-light-outline-variant text-label-md cursor-pointer"
+                    >
+                      Open Deal
+                    </button>
+                  </div>
                 </div>
-                <div className="flex items-center gap-3">
-                  <span
-                    className={`font-semibold text-label-md ${
-                      req.status === 'Accepted'
-                        ? 'text-success'
-                        : req.status === 'Pending'
-                        ? 'text-warning'
-                        : 'text-light-outline'
-                    }`}
-                  >
-                    {req.status}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => navigate(ROUTES.opportunityDetails(req.opportunityId))}
-                    className="px-4 py-2 rounded border border-light-outline-variant text-label-md cursor-pointer"
-                  >
-                    Open Deal
-                  </button>
+              ))}
+            </div>
+          )}
+        </section>
+      )}
+
+      {activeNav === 'notifications' && (
+        <section className="flex flex-col gap-5">
+          <h1 className="font-headline text-headline-lg">Notifications</h1>
+          {notifications.length === 0 ? (
+            <div className="bg-light-surface-container-lowest dark:bg-dark-surface-container border border-light-outline-variant rounded-md p-10 text-center flex flex-col items-center gap-2">
+              <p className="text-title-md">You&apos;re all caught up</p>
+              <p className="text-body-sm text-light-on-surface-variant max-w-md">
+                Updates about interest approvals, new messages, and billing confirmations will appear here.
+              </p>
+            </div>
+          ) : (
+            <div className="bg-light-surface-container-lowest dark:bg-dark-surface-container border border-light-outline-variant rounded-md divide-y divide-light-outline-variant">
+              {notifications.map((note) => (
+                <div
+                  key={note.id}
+                  className={`p-5 flex flex-wrap items-start justify-between gap-4 ${
+                    note.isRead ? 'opacity-80' : ''
+                  }`}
+                >
+                  <div className="flex flex-col gap-1 max-w-2xl">
+                    <div className="flex items-center gap-2">
+                      {!note.isRead && (
+                        <span className="w-2 h-2 rounded-full bg-light-primary shrink-0" aria-hidden="true" />
+                      )}
+                      <p className="text-title-md">{note.title}</p>
+                    </div>
+                    <p className="text-body-sm text-light-on-surface-variant">{note.body}</p>
+                    <span className="font-mono text-label-sm text-light-on-surface-variant tabular-nums">
+                      {note.createdAt}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    {note.actionUrl && note.actionUrl.startsWith('/') && (
+                      <button
+                        type="button"
+                        onClick={() => navigate(note.actionUrl!)}
+                        className="px-3 py-1.5 rounded border border-light-outline-variant text-label-md cursor-pointer"
+                      >
+                        Open
+                      </button>
+                    )}
+                    {!note.isRead && onMarkNotificationRead && (
+                      <button
+                        type="button"
+                        onClick={() => onMarkNotificationRead(note.id)}
+                        className="px-3 py-1.5 rounded bg-light-primary text-light-on-primary text-label-md cursor-pointer"
+                      >
+                        Mark Read
+                      </button>
+                    )}
+                  </div>
                 </div>
-              </div>
-            ))}
-          </div>
+              ))}
+            </div>
+          )}
         </section>
       )}
 
@@ -490,15 +640,15 @@ export const InvestorDashboardPage: React.FC<InvestorDashboardPageProps> = ({
                 Billing &amp; Plan (Paystack NGN)
               </h1>
               <p className="font-body text-body-md text-light-on-surface-variant dark:text-dark-on-surface-variant">
-                Manage your investor membership and view verified Paystack payment receipts.
+                Review your active Investor subscription, server-enforced usage limits, unlocked Premium Reports, and verified Paystack receipts.
               </p>
             </div>
             <button
               type="button"
-              onClick={() => navigate(ROUTES.pricing)}
+              onClick={() => navigate(`${ROUTES.pricing}?tab=investor`)}
               className="px-4 py-2 rounded border border-light-outline-variant text-label-lg hover:bg-light-surface-container-low cursor-pointer"
             >
-              Compare All Plans
+              Compare All Plans &amp; Terms
             </button>
           </div>
 
@@ -508,82 +658,218 @@ export const InvestorDashboardPage: React.FC<InvestorDashboardPageProps> = ({
             </div>
           )}
 
-          {/* Active Subscription Card */}
-          <div className="bg-light-surface-container-lowest dark:bg-dark-surface-container border border-light-outline-variant rounded-md p-6 flex flex-wrap items-center justify-between gap-4">
-            <div>
-              <p className="text-label-md text-light-on-surface-variant uppercase tracking-wide">
-                Active Plan
-              </p>
-              <p className="font-headline text-headline-md text-light-on-surface dark:text-dark-on-surface mt-1">
-                {subscription?.planCode === 'investor_enterprise'
-                  ? 'Investor Enterprise'
-                  : subscription?.planCode === 'investor_premium'
-                  ? 'Investor Premium'
-                  : user.plan}
-              </p>
-              <p className="text-body-sm text-light-on-surface-variant mt-1">
-                {subscription?.status === 'active' && subscription.currentPeriodEnd
-                  ? `Active via Paystack · Renews on ${new Date(subscription.currentPeriodEnd).toLocaleDateString()}`
-                  : 'Upgrade anytime using Paystack (NGN). Activation occurs automatically after server-side verification.'}
-              </p>
+          {billingNotice && (
+            <div role="status" className="rounded-md border border-success bg-success-container text-on-success-container px-4 py-3 text-body-sm">
+              {billingNotice}
             </div>
-            <span
-              className={`px-3 py-1 rounded text-label-md font-semibold ${
-                subscription?.status === 'active'
-                  ? 'bg-success-container text-on-success-container'
-                  : 'bg-light-surface-container-low text-light-on-surface-variant border border-light-outline-variant'
-              }`}
-            >
-              {subscription?.status === 'active' ? 'Active Subscription' : 'Free Tier'}
-            </span>
+          )}
+
+          {/* Active Subscription & Usage Quota Summary */}
+          <div className="bg-light-surface-container-lowest dark:bg-dark-surface-container border border-light-outline-variant rounded-md p-6 flex flex-col gap-5">
+            <div className="flex flex-wrap items-start justify-between gap-4">
+              <div>
+                <p className="text-label-md text-light-on-surface-variant uppercase tracking-wide">
+                  Current Investor Plan
+                </p>
+                <p className="font-headline text-headline-md text-light-on-surface dark:text-dark-on-surface mt-1">
+                  {entitlements?.planLabel ??
+                    (subscription?.planLabel ||
+                      (subscription?.planCode === 'investor_enterprise'
+                        ? 'Investor Enterprise'
+                        : subscription?.planCode === 'investor_premium'
+                        ? 'Investor Premium'
+                        : user.plan))}
+                </p>
+                <p className="text-body-sm text-light-on-surface-variant mt-1">
+                  {subscription?.isActive && subscription.currentPeriodEnd
+                    ? subscription.cancelAtPeriodEnd
+                      ? `Cancellation scheduled · Access remains active until ${new Date(subscription.currentPeriodEnd).toLocaleDateString()}. No automatic renewal will occur.`
+                      : `Active 30-day period via Paystack · Ends on ${new Date(subscription.currentPeriodEnd).toLocaleDateString()} (manual renewal — no automatic card debit).`
+                    : subscription?.isExpired
+                    ? 'Your previous paid period has expired. Your account is currently on Free Investor until you renew via Paystack (NGN). Any previously purchased Premium Reports remain permanently accessible.'
+                    : 'Currently on Free Investor (₦0). Upgrade via Paystack (NGN) to unlock Express Interest, approved connections, higher save limits, and Premium Report eligibility.'}
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <span
+                  className={`px-3 py-1 rounded text-label-md font-semibold ${
+                    subscription?.isActive
+                      ? 'bg-success-container text-on-success-container'
+                      : 'bg-light-surface-container-low text-light-on-surface-variant border border-light-outline-variant'
+                  }`}
+                >
+                  {subscription?.isActive
+                    ? subscription.cancelAtPeriodEnd
+                      ? 'Active (Cancels at Period End)'
+                      : 'Active Subscription'
+                    : subscription?.isExpired
+                    ? 'Expired — Reverted to Free'
+                    : 'Free Investor'}
+                </span>
+                {isLiveSupabaseEnabled() &&
+                  subscription?.isActive &&
+                  !subscription.cancelAtPeriodEnd && (
+                    <button
+                      type="button"
+                      disabled={cancellingSub}
+                      onClick={() => void handleCancelSubscription()}
+                      className="px-3 py-1.5 rounded border border-light-outline-variant text-label-md hover:bg-light-surface-container-low cursor-pointer disabled:opacity-60"
+                    >
+                      {cancellingSub ? 'Scheduling...' : 'Cancel at Period End'}
+                    </button>
+                  )}
+              </div>
+            </div>
+
+            {/* Server-Enforced Usage Limits */}
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 pt-4 border-t border-light-outline-variant text-body-sm">
+              <div className="rounded bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant p-3.5">
+                <p className="text-light-on-surface-variant">Saved Opportunities</p>
+                <p className="font-mono text-title-md text-light-on-surface dark:text-dark-on-surface tabular-nums mt-0.5">
+                  {savedIds.length} / {entitlements?.limits.maxSavedOpportunities ?? 5}
+                </p>
+              </div>
+              <div className="rounded bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant p-3.5">
+                <p className="text-light-on-surface-variant">Express Interest &amp; Connections</p>
+                <p className="font-semibold text-title-sm text-light-on-surface dark:text-dark-on-surface mt-0.5">
+                  {entitlements?.limits.canExpressInterest ? 'Enabled' : 'Requires Paid Plan'}
+                </p>
+              </div>
+              <div className="rounded bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant p-3.5">
+                <p className="text-light-on-surface-variant">Premium Reports (₦15,000 each)</p>
+                <p className="font-semibold text-title-sm text-light-on-surface dark:text-dark-on-surface mt-0.5">
+                  {entitlements?.limits.canPurchasePremiumReports ? 'Eligible to Purchase' : 'Requires Paid Plan'}
+                </p>
+              </div>
+            </div>
           </div>
 
-          {/* Paystack NGN Upgrade Cards */}
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-            {(['investor_premium', 'investor_enterprise'] as const).map((itemId) => {
-              const catalogItem = paystackCatalog.find((i) => i.id === itemId);
-              const isPremium = itemId === 'investor_premium';
+          {/* Transparent Investor Upgrade Cards */}
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+            {INVESTOR_PLANS.filter((p) => p.catalogItemId !== null).map((plan) => {
+              const catalogItem = paystackCatalog.find((i) => i.id === plan.catalogItemId);
               const priceLabel = formatPaystackAmount(
-                catalogItem?.amountMinor ?? (isPremium ? 2_500_000 : 10_000_000),
+                catalogItem?.amountMinor ?? plan.priceMinor,
                 catalogItem?.currency ?? 'NGN'
               );
               return (
                 <article
-                  key={itemId}
-                  className="bg-light-surface-container-lowest dark:bg-dark-surface-container border border-light-outline-variant rounded-md p-6 flex flex-col justify-between gap-5"
+                  key={plan.id}
+                  className={`bg-light-surface-container-lowest dark:bg-dark-surface-container rounded-md p-6 flex flex-col justify-between gap-5 ${
+                    plan.recommended
+                      ? 'border-2 border-light-primary'
+                      : 'border border-light-outline-variant'
+                  }`}
                 >
-                  <div className="flex flex-col gap-2">
-                    <h2 className="font-body text-title-lg text-light-on-surface dark:text-dark-on-surface">
-                      {isPremium ? 'Investor Premium' : 'Investor Enterprise'}
-                    </h2>
+                  <div className="flex flex-col gap-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <h2 className="font-body text-title-lg text-light-on-surface dark:text-dark-on-surface">
+                        {plan.name}
+                      </h2>
+                      {plan.recommended && (
+                        <span className="px-2.5 py-0.5 rounded text-label-sm font-semibold bg-light-primary text-light-on-primary">
+                          Recommended
+                        </span>
+                      )}
+                    </div>
                     <p className="font-headline text-headline-md text-light-on-surface dark:text-dark-on-surface tabular-nums">
                       {priceLabel}
-                      <span className="font-body text-body-sm text-light-on-surface-variant"> / month</span>
+                      <span className="font-body text-body-sm text-light-on-surface-variant">
+                        {' '}
+                        / month (30 days · NGN)
+                      </span>
                     </p>
-                    <p className="font-body text-body-sm text-light-on-surface-variant">
-                      {isPremium
-                        ? 'Priority access to newly submitted deals, deeper due-diligence briefs, and sector alerts.'
-                        : 'Institutional deal sourcing, priority verification reviews, and team-level deal tracking.'}
+                    <p className="font-mono text-body-sm text-light-primary dark:text-dark-primary">
+                      {plan.usageLimitSummary}
+                    </p>
+                    <ul className="list-disc list-inside text-body-sm text-light-on-surface-variant space-y-1">
+                      {plan.includedFeatures.map((feat) => (
+                        <li key={feat}>{feat}</li>
+                      ))}
+                    </ul>
+                    {plan.plannedFeatures.length > 0 && (
+                      <div className="rounded bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant p-3 text-body-sm text-light-on-surface-variant">
+                        <p className="font-semibold text-light-on-surface dark:text-dark-on-surface mb-1">
+                          Planned / In Development (Not Yet Live):
+                        </p>
+                        <ul className="list-disc list-inside space-y-0.5">
+                          {plan.plannedFeatures.map((item) => (
+                            <li key={item}>{item}</li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+                  </div>
+                  <div className="flex flex-col gap-2">
+                    <button
+                      type="button"
+                      disabled={checkoutItemId !== null}
+                      onClick={() => void handlePaystackUpgrade(plan.catalogItemId!)}
+                      className="w-full py-2.5 px-4 rounded bg-light-primary text-light-on-primary hover:bg-light-primary-container font-body text-label-lg cursor-pointer disabled:opacity-60"
+                    >
+                      {checkoutItemId === plan.catalogItemId
+                        ? 'Redirecting to Paystack...'
+                        : `Pay ${priceLabel} with Paystack (NGN)`}
+                    </button>
+                    <p className="text-label-sm text-light-on-surface-variant text-center">
+                      Platform service fee · 30-day manual renewal · No auto-debit
                     </p>
                   </div>
-                  <button
-                    type="button"
-                    disabled={checkoutItemId !== null}
-                    onClick={() => void handlePaystackUpgrade(itemId)}
-                    className="w-full py-2.5 px-4 rounded bg-light-primary text-light-on-primary hover:bg-light-primary-container font-body text-label-lg cursor-pointer disabled:opacity-60"
-                  >
-                    {checkoutItemId === itemId ? 'Redirecting to Paystack...' : 'Pay with Paystack (NGN)'}
-                  </button>
                 </article>
               );
             })}
+          </div>
+
+          {/* Permanently Unlocked Premium Opportunity Reports */}
+          <div className="bg-light-surface-container-lowest dark:bg-dark-surface-container border border-light-outline-variant rounded-md p-6 flex flex-col gap-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className="font-body text-title-md text-light-on-surface dark:text-dark-on-surface">
+                My Unlocked Premium Opportunity Reports
+              </h2>
+              <span className="font-mono text-body-sm text-light-on-surface-variant">
+                {PREMIUM_REPORT_DEFINITION.priceDisplay} one-time per opportunity
+              </span>
+            </div>
+            <p className="text-body-sm text-light-on-surface-variant">
+              {PREMIUM_REPORT_DEFINITION.retentionGuarantee}
+            </p>
+            {(entitlements?.unlockedReportOpportunityIds.length ?? 0) === 0 ? (
+              <p className="text-body-sm text-light-on-surface-variant pt-1">
+                No Premium Opportunity Reports purchased yet. Active Investor Premium and Enterprise members can unlock individual reports directly from any live opportunity page.
+              </p>
+            ) : (
+              <div className="divide-y divide-light-outline-variant border border-light-outline-variant rounded-md">
+                {entitlements!.unlockedReportOpportunityIds.map((oppId) => {
+                  const opp = opportunities.find((o) => o.id === oppId);
+                  return (
+                    <div key={oppId} className="p-4 flex flex-wrap items-center justify-between gap-3">
+                      <div>
+                        <p className="font-body text-title-sm font-semibold">
+                          {opp?.title ?? `Opportunity ${oppId.slice(0, 8)}`}
+                        </p>
+                        <p className="text-body-sm text-light-on-surface-variant">
+                          Permanent report access unlocked
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => navigate(ROUTES.opportunityDetails(oppId))}
+                        className="px-4 py-2 rounded border border-light-outline-variant text-label-md hover:bg-light-surface-container-low cursor-pointer"
+                      >
+                        Open Report
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </div>
 
           {/* Billing History */}
           <div className="bg-light-surface-container-lowest dark:bg-dark-surface-container border border-light-outline-variant rounded-md overflow-hidden">
             <div className="px-6 py-4 border-b border-light-outline-variant flex items-center justify-between">
               <h2 className="font-body text-title-md text-light-on-surface dark:text-dark-on-surface">
-                Payment History
+                Payment History &amp; Verified Receipts
               </h2>
               {billingLoading && (
                 <span className="text-body-sm text-light-on-surface-variant">Loading...</span>
@@ -591,7 +877,7 @@ export const InvestorDashboardPage: React.FC<InvestorDashboardPageProps> = ({
             </div>
             {billingHistory.length === 0 ? (
               <div className="p-6 text-body-sm text-light-on-surface-variant">
-                No Paystack transactions recorded yet. Completed payments will appear here with their verified reference numbers.
+                No Paystack transactions recorded yet. Completed payments appear here with their verified reference numbers. Failed or cancelled attempts never activate a plan.
               </div>
             ) : (
               <div className="divide-y divide-light-outline-variant">
@@ -599,9 +885,10 @@ export const InvestorDashboardPage: React.FC<InvestorDashboardPageProps> = ({
                   <div key={rec.id} className="px-6 py-4 flex flex-wrap items-center justify-between gap-4">
                     <div>
                       <p className="font-body text-title-md text-light-on-surface dark:text-dark-on-surface">
-                        {rec.purpose === 'premium_report'
-                          ? 'Premium Due-Diligence Report'
-                          : 'Investor Subscription'}
+                        {rec.itemLabel ??
+                          (rec.purpose === 'premium_report'
+                            ? 'Premium Opportunity Report'
+                            : 'Investor Subscription')}
                       </p>
                       <p className="font-mono text-body-sm text-light-on-surface-variant">
                         Ref: {rec.providerReference} · {new Date(rec.paidAt || rec.createdAt).toLocaleDateString()}
@@ -627,6 +914,21 @@ export const InvestorDashboardPage: React.FC<InvestorDashboardPageProps> = ({
                 ))}
               </div>
             )}
+          </div>
+
+          {/* Payment vs. Investment Distinction */}
+          <div
+            role="note"
+            className="rounded-md border border-gold-accent/60 bg-soft-beige/60 dark:bg-dark-surface-container-low p-5 flex flex-col gap-2 text-body-sm"
+          >
+            <p className="font-semibold text-charcoal dark:text-dark-on-surface">
+              {PAYMENT_VS_INVESTMENT_DISCLAIMER.heading}
+            </p>
+            <ul className="list-disc list-inside text-light-on-surface-variant space-y-1">
+              {PAYMENT_VS_INVESTMENT_DISCLAIMER.points.map((point) => (
+                <li key={point}>{point}</li>
+              ))}
+            </ul>
           </div>
         </section>
       )}

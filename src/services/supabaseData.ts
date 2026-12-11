@@ -17,6 +17,11 @@ import {
 } from '../lib/supabase/client';
 import { STORAGE_BUCKETS } from '../lib/rbac';
 import { IMAGES } from '../data/seed';
+import {
+  extractPlanIdFromSubscriptionCode,
+  getPlanDisplayLabel,
+  isOwnerPlanId,
+} from '../lib/plans';
 import type {
   AIAnalysisData,
   AccountRole,
@@ -377,10 +382,42 @@ export function consumePendingOAuthIntent(): {
   }
 }
 
-function formatPlanLabel(plan: DbSubscriptionPlan | undefined): UserProfile['plan'] {
-  if (plan === 'investor_enterprise') return 'Investor Enterprise';
-  if (plan === 'investor_premium') return 'Investor Premium';
-  return 'Free';
+function formatPlanLabel(
+  sub:
+    | {
+        plan_code: DbSubscriptionPlan;
+        status?: string | null;
+        provider_subscription_code?: string | null;
+        current_period_end?: string | null;
+      }
+    | undefined,
+  role: AccountRole
+): UserProfile['plan'] {
+  if (!sub) {
+    return role === 'owner' ? 'Owner Free' : 'Free Investor';
+  }
+  const periodEndMs = sub.current_period_end ? Date.parse(sub.current_period_end) : Number.NaN;
+  const isActive = sub.status === 'active' && (Number.isNaN(periodEndMs) || periodEndMs > Date.now());
+  if (!isActive) {
+    return role === 'owner' ? 'Owner Free' : 'Free Investor';
+  }
+  const encodedPlanId = extractPlanIdFromSubscriptionCode(sub.provider_subscription_code);
+  if (encodedPlanId) {
+    if (role === 'owner' && isOwnerPlanId(encodedPlanId)) {
+      return getPlanDisplayLabel(encodedPlanId, role);
+    }
+    if (role !== 'owner' && !isOwnerPlanId(encodedPlanId)) {
+      return getPlanDisplayLabel(encodedPlanId, role);
+    }
+  }
+  if (role === 'owner') {
+    if (sub.plan_code === 'investor_enterprise') return 'Owner Enterprise';
+    if (sub.plan_code === 'investor_premium') return 'Owner Starter';
+    return 'Owner Free';
+  }
+  if (sub.plan_code === 'investor_enterprise') return 'Investor Enterprise';
+  if (sub.plan_code === 'investor_premium') return 'Investor Premium';
+  return 'Free Investor';
 }
 
 function mapVerificationFromDb(
@@ -446,13 +483,26 @@ function parseMilestones(
   value: Json | null | undefined
 ): { title: string; status: 'Completed' | 'In Progress' | 'Upcoming'; date: string }[] {
   if (!Array.isArray(value)) return [];
-  return value.filter(
-    (item): item is { title: string; status: 'Completed' | 'In Progress' | 'Upcoming'; date: string } =>
-      Boolean(item) &&
-      typeof item === 'object' &&
-      !Array.isArray(item) &&
-      typeof (item as Record<string, unknown>).title === 'string'
-  );
+  const results: { title: string; status: 'Completed' | 'In Progress' | 'Upcoming'; date: string }[] = [];
+  for (const item of value) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const record = item as Record<string, unknown>;
+    const rawTitle =
+      typeof record.title === 'string' && record.title.trim()
+        ? record.title.trim()
+        : typeof record.phase === 'string' && record.phase.trim()
+          ? record.phase.trim()
+          : '';
+    if (!rawTitle) continue;
+    const rawStatus = record.status;
+    const status: 'Completed' | 'In Progress' | 'Upcoming' =
+      rawStatus === 'Completed' || rawStatus === 'In Progress' || rawStatus === 'Upcoming'
+        ? rawStatus
+        : 'Upcoming';
+    const date = typeof record.date === 'string' && record.date.trim() ? record.date.trim() : 'TBD';
+    results.push({ title: rawTitle, status, date });
+  }
+  return results;
 }
 
 function resolveCoverUrl(client: SupabaseClient<Database>, coverPath: string | null): string {
@@ -542,7 +592,7 @@ export async function loadCurrentLiveAuthProfile(
       .maybeSingle(),
     client
       .from('subscriptions')
-      .select('plan_code, status')
+      .select('plan_code, status, provider_subscription_code, current_period_end')
       .eq('user_id', user.id)
       .order('created_at', { ascending: false })
       .limit(1),
@@ -573,7 +623,7 @@ export async function loadCurrentLiveAuthProfile(
       focusSectors: investorProfile?.focus_sectors ?? ['Clean Energy', 'Agriculture'],
       preferredLocations: investorProfile?.preferred_locations ?? ['East Africa', 'West Africa'],
       ticketRange,
-      plan: formatPlanLabel(activeSub?.plan_code),
+      plan: formatPlanLabel(activeSub, profileRow.role),
     },
   };
 }
@@ -620,7 +670,7 @@ export async function signUpLiveUser(params: {
   const normalizedEmail = params.email.trim().toLowerCase();
   const trimmedName = params.fullName.trim();
 
-  // Attempt server-side auto-confirmed registration first so new Investor/Owner/Scout accounts
+  // Attempt server-side auto-confirmed registration first so new Investor/Owner accounts
   // activate cleanly with authoritative role persistence in public.profiles and role tables.
   let shouldFallbackToClientSignUp = false;
   try {
@@ -1007,7 +1057,7 @@ export async function fetchLiveOpportunities(
       .order('created_at', { ascending: false }),
     client
       .from('opportunity_ai_analyses')
-      .select('*')
+      .select('opportunity_id, summary, suggested_category, missing_information, review_questions, created_at')
       .in('opportunity_id', oppIds)
       .eq('is_latest', true),
   ]);
@@ -1036,14 +1086,14 @@ export async function fetchLiveOpportunities(
 
   const aiByOpp = new Map<string, AIAnalysisData>();
   for (const a of aiRows) {
+    // Premium report sections (investmentThesis, riskConsiderations) are fetched exclusively
+    // from GET /api/opportunities/:opportunityId/premium-report after server-side purchase verification.
     aiByOpp.set(a.opportunity_id, {
       summary: a.summary,
       suggestedCategory: a.suggested_category,
       missingInformation: parseJsonStringArray(a.missing_information),
       reviewQuestions: parseJsonStringArray(a.review_questions),
       analysisDate: formatShortDate(a.created_at),
-      investmentThesis: a.investment_thesis ?? undefined,
-      riskConsiderations: parseJsonStringArray(a.risk_considerations),
     });
   }
 
@@ -1105,129 +1155,62 @@ export async function fetchLiveSavedOpportunityIds(
   return (data ?? []).map((row) => row.opportunity_id);
 }
 
-export async function toggleLiveSavedOpportunity(
-  client: SupabaseClient<Database>,
-  userId: string,
-  opportunityId: string,
-  currentlySaved: boolean
-): Promise<void> {
-  if (!isUuid(opportunityId)) return;
-  if (currentlySaved) {
-    await client
-      .from('saved_opportunities')
-      .delete()
-      .eq('user_id', userId)
-      .eq('opportunity_id', opportunityId);
-  } else {
-    await client.from('saved_opportunities').insert({
-      user_id: userId,
-      opportunity_id: opportunityId,
-    });
-  }
-}
-
 export async function createLiveOpportunity(
-  client: SupabaseClient<Database>,
+  _client: SupabaseClient<Database>,
   ownerId: string,
   opp: Opportunity
 ): Promise<Opportunity> {
-  // Primary path: authenticated server-side submission publishes immediately so investors
-  // can discover the listing right away, while verification_state stays 'pending' for Admin review.
-  try {
-    const authHeaders = await getBearerAuthHeaders();
-    if (authHeaders.Authorization) {
-      const response = await fetch('/api/opportunities', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...authHeaders,
-        },
-        body: JSON.stringify({
-          title: opp.title,
-          category: opp.category,
-          sector: opp.sector,
-          location: opp.location,
-          stage: opp.stage,
-          ownerPrivacyMode: opp.ownerPrivacyMode,
-          shortDescription: opp.shortDescription,
-          fullDescription: opp.fullDescription,
-          background: opp.background,
-          goalsAndRequirements: opp.goalsAndRequirements,
-          fundingTarget: opp.fundingTarget,
-          coverImagePath: opp.coverImagePath ?? null,
-          imageAlt: opp.imageAlt,
-          metrics: opp.metrics,
-          milestones: opp.milestones,
-        }),
-      });
-
-      if (response.ok) {
-        const created = (await response.json()) as {
-          id: string;
-          ownerId: string;
-          createdAt: string;
-        };
-        return {
-          ...opp,
-          id: created.id,
-          ownerId: created.ownerId || ownerId,
-          isSampleData: false,
-          verification: 'Pending Review',
-          documents: [],
-          createdAt: formatShortDate(created.createdAt),
-        };
-      }
-
-      if (response.status >= 400 && response.status < 500) {
-        const errPayload = (await response.json().catch(() => ({}))) as { error?: string };
-        throw new Error(errPayload.error || 'Unable to submit opportunity.');
-      }
-    }
-  } catch (err) {
-    // Re-throw explicit validation/auth errors; fall back only on network/5xx unavailability
-    if (err instanceof Error && !err.message.toLowerCase().includes('failed to fetch')) {
-      throw err;
-    }
+  // Always route live opportunity creation through server-side POST /api/opportunities so
+  // Opportunity Owner subscription quotas (Starter: 1, Growth: 5, Enterprise: 20) are
+  // strictly enforced on the backend without any unvalidated client fallback.
+  const authHeaders = await getBearerAuthHeaders();
+  if (!authHeaders.Authorization) {
+    throw new Error('Please sign in as an Opportunity Owner to publish an opportunity.');
   }
 
-  const { data, error } = await client
-    .from('opportunities')
-    .insert({
-      owner_id: ownerId,
+  const response = await fetch('/api/opportunities', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...authHeaders,
+    },
+    body: JSON.stringify({
       title: opp.title,
       category: opp.category,
       sector: opp.sector,
       location: opp.location,
       stage: opp.stage,
-      status: 'pending_review',
-      verification_state: 'pending',
-      owner_privacy_mode: opp.ownerPrivacyMode,
-      is_sample_data: false,
-      short_description: opp.shortDescription,
-      full_description: opp.fullDescription,
+      ownerPrivacyMode: opp.ownerPrivacyMode,
+      shortDescription: opp.shortDescription,
+      fullDescription: opp.fullDescription,
       background: opp.background,
-      goals_and_requirements: opp.goalsAndRequirements,
-      funding_target_label: opp.fundingTarget,
-      cover_image_path: opp.coverImagePath ?? null,
-      cover_image_alt: opp.imageAlt,
-      key_metrics: opp.metrics as unknown as Json,
-      milestones: opp.milestones as unknown as Json,
-    })
-    .select('id, created_at')
-    .single();
+      goalsAndRequirements: opp.goalsAndRequirements,
+      fundingTarget: opp.fundingTarget,
+      coverImagePath: opp.coverImagePath ?? null,
+      imageAlt: opp.imageAlt,
+      metrics: opp.metrics,
+      milestones: opp.milestones,
+    }),
+  });
 
-  if (error || !data) {
-    throw new Error(error?.message || 'Unable to save opportunity.');
+  if (!response.ok) {
+    const errPayload = (await response.json().catch(() => ({}))) as { error?: string };
+    throw new Error(errPayload.error || 'Unable to publish opportunity right now.');
   }
 
+  const created = (await response.json()) as {
+    id: string;
+    ownerId: string;
+    createdAt: string;
+  };
   return {
     ...opp,
-    id: data.id,
-    ownerId,
+    id: created.id,
+    ownerId: created.ownerId || ownerId,
     isSampleData: false,
     verification: 'Pending Review',
     documents: [],
-    createdAt: formatShortDate(data.created_at),
+    createdAt: formatShortDate(created.createdAt),
   };
 }
 
@@ -1704,39 +1687,6 @@ export async function fetchLiveInterestRequests(
   });
 }
 
-export async function createLiveInterestRequest(
-  client: SupabaseClient<Database>,
-  investorId: string,
-  opportunityId: string,
-  ticketSize: string,
-  introMessage: string
-): Promise<void> {
-  if (!isUuid(opportunityId)) return;
-
-  const { data: opp, error: oppErr } = await client
-    .from('opportunities')
-    .select('id, owner_id')
-    .eq('id', opportunityId)
-    .single();
-
-  if (oppErr || !opp) {
-    throw new Error('Opportunity could not be found or is not published.');
-  }
-
-  const { error } = await client.from('interest_requests').insert({
-    opportunity_id: opp.id,
-    investor_id: investorId,
-    owner_id: opp.owner_id,
-    indicative_ticket_range: ticketSize,
-    intro_message: introMessage,
-    status: 'pending',
-  });
-
-  if (error) {
-    throw new Error(error.message);
-  }
-}
-
 export async function decideLiveInterestRequest(
   client: SupabaseClient<Database>,
   requestId: string,
@@ -1761,13 +1711,18 @@ export async function decideLiveInterestRequest(
 
   // Accepting opens a private investor-owner connection thread
   if (decision === 'Accepted') {
-    await client.from('connections').insert({
+    const { error: connError } = await client.from('connections').insert({
       opportunity_id: updatedReq.opportunity_id,
       interest_request_id: updatedReq.id,
       investor_id: updatedReq.investor_id,
       owner_id: updatedReq.owner_id,
       status: 'active',
     });
+
+    // Ignore Postgres unique-violation (23505) if a connection already exists for this request
+    if (connError && connError.code !== '23505') {
+      throw new Error(connError.message || 'Interest accepted, but failed to open connection thread.');
+    }
   }
 }
 
@@ -1786,7 +1741,7 @@ export async function fetchLiveConversations(
   const connIds = conns.map((c) => c.id);
   const partnerIds = conns.map((c) => (c.investor_id === currentUserId ? c.owner_id : c.investor_id));
 
-  const [{ data: msgRows }, { data: partnerSummaries }] = await Promise.all([
+  const [{ data: msgRows }, { data: partnerSummaries }, { data: attachmentRows }] = await Promise.all([
     client
       .from('messages')
       .select('*')
@@ -1796,15 +1751,26 @@ export async function fetchLiveConversations(
       .from('connected_profile_summaries')
       .select('id, full_name, organization, avatar_url')
       .in('id', partnerIds),
+    client
+      .from('message_attachments')
+      .select('id, message_id, file_name')
+      .in('connection_id', connIds),
   ]);
 
   const oppMap = new Map(opportunities.map((o) => [o.id, o]));
   const partnerMap = new Map((partnerSummaries ?? []).map((p) => [p.id, p]));
+  const attachmentByMsgId = new Map<string, { id: string; fileName: string }>();
+  for (const att of attachmentRows ?? []) {
+    if (!attachmentByMsgId.has(att.message_id)) {
+      attachmentByMsgId.set(att.message_id, { id: att.id, fileName: att.file_name });
+    }
+  }
   const msgsByConn = new Map<string, ChatMessage[]>();
 
   for (const m of msgRows ?? []) {
     const isMe = m.sender_id === currentUserId;
     const partner = partnerMap.get(m.sender_id);
+    const att = attachmentByMsgId.get(m.id);
     const list = msgsByConn.get(m.connection_id) ?? [];
     list.push({
       id: m.id,
@@ -1815,6 +1781,8 @@ export async function fetchLiveConversations(
         hour: '2-digit',
         minute: '2-digit',
       }),
+      attachment: att?.fileName,
+      attachmentId: att?.id,
     });
     msgsByConn.set(m.connection_id, list);
   }
@@ -1882,7 +1850,7 @@ export async function fetchLiveNotifications(
     type: n.type,
     title: n.title,
     body: n.body,
-    linkPath: n.action_url,
+    actionUrl: n.action_url ?? undefined,
     isRead: n.is_read,
     createdAt: formatShortDate(n.created_at),
   }));

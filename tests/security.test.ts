@@ -11,11 +11,13 @@ import {
   isSafeConfinedStoragePath,
 } from '../server/middleware/auth';
 import {
+  checkCatalogItemEligibility,
   classifyPaystackTransactionStatus,
   getPaystackStatus,
   isValidPaystackReference,
   PAYSTACK_CATALOG,
   reconcileVerifiedPaystackTransaction,
+  resolveEffectiveSubscription,
   resolvePaystackSecretKey,
   validatePaystackTransactionForActivation,
   verifyPaystackWebhookSignature,
@@ -1386,8 +1388,19 @@ describe('Vercel Production Deployment Readiness, Serverless Isolation & Auth Hy
 // ============================================================================
 // 8. PAYSTACK VERIFICATION STATUSES, STRICT IDEMPOTENCY & REFERENCE PRESERVATION
 // ============================================================================
-describe('Paystack Verification Statuses, Idempotency & Reference Preservation', () => {
-  function createMockPaystackAdminDb() {
+function readMockColumnValue(row: Record<string, unknown>, col: string): unknown {
+  if (col.includes('->>')) {
+    const [root, nestedKey] = col.split('->>');
+    const obj = row[root];
+    if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+      return (obj as Record<string, unknown>)[nestedKey] ?? null;
+    }
+    return null;
+  }
+  return row[col] ?? null;
+}
+
+function createMockPaystackAdminDb() {
     const paymentRecords: Array<Record<string, unknown>> = [];
     const subscriptions: Array<Record<string, unknown>> = [];
     const notifications: Array<Record<string, unknown>> = [];
@@ -1398,28 +1411,84 @@ describe('Paystack Verification Statuses, Idempotency & Reference Preservation',
 
     const adminClient = {
       from(table: string) {
+        if (table === 'profiles') {
+          return {
+            select(_cols?: string) {
+              const query = {
+                eq() {
+                  return query;
+                },
+                async maybeSingle() {
+                  return { data: null, error: null };
+                },
+              };
+              return query;
+            },
+          };
+        }
+
         if (table === 'payment_records') {
           return {
             select(_cols?: string) {
-              const filters: Array<[string, unknown]> = [];
+              const filters: Array<(row: Record<string, unknown>) => boolean> = [];
               const query = {
                 eq(col: string, val: unknown) {
-                  filters.push([col, val]);
+                  filters.push((r) => readMockColumnValue(r, col) === val);
+                  return query;
+                },
+                neq(col: string, val: unknown) {
+                  filters.push((r) => readMockColumnValue(r, col) !== val);
+                  return query;
+                },
+                is(col: string, val: unknown) {
+                  filters.push((r) => readMockColumnValue(r, col) === val);
                   return query;
                 },
                 async maybeSingle() {
                   const found =
-                    paymentRecords.find((r) => filters.every(([k, v]) => r[k] === v)) ?? null;
-                  return { data: found, error: null };
+                    paymentRecords.find((r) => filters.every((fn) => fn(r))) ?? null;
+                  return { data: found ? { ...found } : null, error: null };
                 },
               };
               return query;
             },
             insert(row: Record<string, unknown>) {
+              const dupRef = paymentRecords.find(
+                (r) => r.provider_reference && r.provider_reference === row.provider_reference
+              );
+              const dupWh = paymentRecords.find(
+                (r) => r.webhook_event_id && r.webhook_event_id === row.webhook_event_id
+              );
+              if (dupRef || dupWh) {
+                const err = { code: '23505', message: 'duplicate key value violates unique constraint' };
+                return {
+                  select: () => ({
+                    single: async () => ({ data: null, error: err }),
+                    maybeSingle: async () => ({ data: null, error: err }),
+                  }),
+                  then: (resolve: (v: unknown) => unknown) =>
+                    Promise.resolve({ data: null, error: err }).then(resolve),
+                };
+              }
               paymentInsertCount += 1;
-              const created = { id: `pay-${paymentRecords.length + 1}`, ...row };
+              const now = new Date().toISOString();
+              const created = {
+                id: `pay-${paymentRecords.length + 1}`,
+                subscription_id: null,
+                webhook_event_id: null,
+                created_at: now,
+                updated_at: now,
+                ...row,
+              };
               paymentRecords.push(created);
-              return Promise.resolve({ data: created, error: null });
+              return {
+                select: () => ({
+                  single: async () => ({ data: { ...created }, error: null }),
+                  maybeSingle: async () => ({ data: { ...created }, error: null }),
+                }),
+                then: (resolve: (v: unknown) => unknown) =>
+                  Promise.resolve({ data: { ...created }, error: null }).then(resolve),
+              };
             },
             upsert(row: Record<string, unknown>, opts?: { onConflict?: string }) {
               const conflictKey = opts?.onConflict || 'provider_reference';
@@ -1434,13 +1503,46 @@ describe('Paystack Verification Statuses, Idempotency & Reference Preservation',
               return Promise.resolve({ data: created, error: null });
             },
             update(patch: Record<string, unknown>) {
-              return {
+              const predicates: Array<(row: Record<string, unknown>) => boolean> = [];
+              const apply = () => {
+                const matched = paymentRecords.filter((r) => predicates.every((fn) => fn(r)));
+                if (patch.webhook_event_id) {
+                  const conflict = paymentRecords.find(
+                    (r) => !matched.includes(r) && r.webhook_event_id === patch.webhook_event_id
+                  );
+                  if (conflict) {
+                    return {
+                      data: null,
+                      error: { code: '23505', message: 'duplicate webhook_event_id' },
+                    };
+                  }
+                }
+                for (const target of matched) {
+                  Object.assign(target, { updated_at: new Date().toISOString() }, patch);
+                }
+                return { data: matched.map((m) => ({ ...m })), error: null };
+              };
+              const chain = {
                 eq(col: string, val: unknown) {
-                  const target = paymentRecords.find((r) => r[col] === val);
-                  if (target) Object.assign(target, patch);
-                  return Promise.resolve({ data: target ?? null, error: null });
+                  predicates.push((r) => readMockColumnValue(r, col) === val);
+                  return chain;
+                },
+                neq(col: string, val: unknown) {
+                  predicates.push((r) => readMockColumnValue(r, col) !== val);
+                  return chain;
+                },
+                is(col: string, val: unknown) {
+                  predicates.push((r) => readMockColumnValue(r, col) === val);
+                  return chain;
+                },
+                select(_cols?: string) {
+                  return Promise.resolve(apply());
+                },
+                then(resolve: (v: unknown) => unknown) {
+                  return Promise.resolve(apply()).then(resolve);
                 },
               };
+              return chain;
             },
           };
         }
@@ -1463,7 +1565,7 @@ describe('Paystack Verification Statuses, Idempotency & Reference Preservation',
                 async maybeSingle() {
                   const found =
                     subscriptions.find((s) => filters.every(([k, v]) => s[k] === v)) ?? null;
-                  return { data: found, error: null };
+                  return { data: found ? { ...found } : null, error: null };
                 },
               };
               return query;
@@ -1476,24 +1578,35 @@ describe('Paystack Verification Statuses, Idempotency & Reference Preservation',
                 select(_cols?: string) {
                   return {
                     async single() {
-                      return { data: created, error: null };
+                      return { data: { ...created }, error: null };
                     },
                     async maybeSingle() {
-                      return { data: created, error: null };
+                      return { data: { ...created }, error: null };
                     },
                   };
                 },
               };
             },
             update(patch: Record<string, unknown>) {
-              return {
+              const predicates: Array<(row: Record<string, unknown>) => boolean> = [];
+              const apply = () => {
+                subscriptionWriteCount += 1;
+                const matched = subscriptions.filter((s) => predicates.every((fn) => fn(s)));
+                for (const target of matched) {
+                  Object.assign(target, patch);
+                }
+                return { data: matched[0] ?? null, error: null };
+              };
+              const chain = {
                 eq(col: string, val: unknown) {
-                  subscriptionWriteCount += 1;
-                  const target = subscriptions.find((s) => s[col] === val);
-                  if (target) Object.assign(target, patch);
-                  return Promise.resolve({ data: target ?? null, error: null });
+                  predicates.push((r) => r[col] === val);
+                  return chain;
+                },
+                then(resolve: (v: unknown) => unknown) {
+                  return Promise.resolve(apply()).then(resolve);
                 },
               };
+              return chain;
             },
           };
         }
@@ -1529,8 +1642,9 @@ describe('Paystack Verification Statuses, Idempotency & Reference Preservation',
       getPaymentInsertCount: () => paymentInsertCount,
       getSubscriptionWriteCount: () => subscriptionWriteCount,
     };
-  }
+}
 
+describe('Paystack Verification Statuses, Idempotency & Reference Preservation', () => {
   it('classifies all Paystack transaction states accurately', () => {
     expect(classifyPaystackTransactionStatus('success')).toBe('succeeded');
     expect(classifyPaystackTransactionStatus('pending')).toBe('pending');
@@ -1718,5 +1832,295 @@ describe('Paystack Verification Statuses, Idempotency & Reference Preservation',
     expect(authPagesCode).toContain('resolvePostAuthRedirectPath(');
   });
 });
+
+describe('Subscription Plan Transparency, NGN Pricing & Backend Limit Enforcement', () => {
+  it('defines exact NGN kobo pricing and explicit numeric usage caps across all Investor, Owner, and Report offerings', async () => {
+    const {
+      INVESTOR_PLANS,
+      OWNER_PLANS,
+      PREMIUM_REPORT_DEFINITION,
+      BILLING_TRANSPARENCY_FAQ,
+      PAYMENT_VS_INVESTMENT_DISCLAIMER,
+    } = await import('../src/lib/plans');
+
+    // Investor plans: ₦0, ₦25,000, ₦100,000
+    expect(INVESTOR_PLANS.map((p) => [p.id, p.priceMinor, p.limits.maxSavedOpportunities])).toEqual([
+      ['free', 0, 5],
+      ['investor_premium', 2_500_000, 50],
+      ['investor_enterprise', 10_000_000, 200],
+    ]);
+
+    // Opportunity Owner plans: ₦15,000 (1 listing), ₦35,000 (5 listings), ₦75,000 (20 listings)
+    expect(OWNER_PLANS.map((p) => [p.id, p.priceMinor, p.limits.maxPublishedOpportunities])).toEqual([
+      ['owner_starter', 1_500_000, 1],
+      ['owner_growth', 3_500_000, 5],
+      ['owner_enterprise', 7_500_000, 20],
+    ]);
+
+    // Server-side Paystack catalog matches all 6 paid NGN items exactly
+    expect(PAYSTACK_CATALOG.investor_premium.amountMinor).toBe(2_500_000);
+    expect(PAYSTACK_CATALOG.investor_enterprise.amountMinor).toBe(10_000_000);
+    expect(PAYSTACK_CATALOG.owner_starter.amountMinor).toBe(1_500_000);
+    expect(PAYSTACK_CATALOG.owner_growth.amountMinor).toBe(3_500_000);
+    expect(PAYSTACK_CATALOG.owner_enterprise.amountMinor).toBe(7_500_000);
+    expect(PAYSTACK_CATALOG.premium_report.amountMinor).toBe(1_500_000);
+
+    // Separate Premium Opportunity Report & 8-question transparency guide present
+    expect(PREMIUM_REPORT_DEFINITION.priceMinor).toBe(1_500_000);
+    expect(PREMIUM_REPORT_DEFINITION.includedContents.length).toBeGreaterThanOrEqual(5);
+    expect(BILLING_TRANSPARENCY_FAQ.length).toBe(8);
+    expect(PAYMENT_VS_INVESTMENT_DISCLAIMER.points.length).toBeGreaterThanOrEqual(4);
+  });
+
+  it('resolves active and expired Investor/Owner plans accurately without requiring migrations beyond 0001–0004', () => {
+    const futureIso = new Date(Date.now() + 10 * 24 * 60 * 60 * 1000).toISOString();
+    const pastIso = new Date(Date.now() - 2 * 24 * 60 * 60 * 1000).toISOString();
+
+    // Free Investor (no subscription row)
+    const freeInvestor = resolveEffectiveSubscription({
+      subscriptionRow: null,
+      userRole: 'investor',
+    });
+    expect(freeInvestor.isActive).toBe(false);
+    expect(freeInvestor.limits.maxSavedOpportunities).toBe(5);
+    expect(freeInvestor.limits.canExpressInterest).toBe(false);
+    expect(freeInvestor.limits.canPurchasePremiumReports).toBe(false);
+
+    // Active Investor Premium
+    const activeInvestorPremium = resolveEffectiveSubscription({
+      subscriptionRow: {
+        id: 'sub-1',
+        plan_code: 'investor_premium',
+        status: 'active',
+        provider: 'paystack',
+        provider_subscription_code: 'plan:investor_premium:OSA_SUB_111',
+        current_period_start: pastIso,
+        current_period_end: futureIso,
+        cancel_at_period_end: false,
+      },
+      userRole: 'investor',
+    });
+    expect(activeInvestorPremium.isActive).toBe(true);
+    expect(activeInvestorPremium.planId).toBe('investor_premium');
+    expect(activeInvestorPremium.limits.maxSavedOpportunities).toBe(50);
+    expect(activeInvestorPremium.limits.canExpressInterest).toBe(true);
+    expect(activeInvestorPremium.limits.canPurchasePremiumReports).toBe(true);
+
+    // Expired Investor Enterprise reverts cleanly to Free Investor limits
+    const expiredInvestor = resolveEffectiveSubscription({
+      subscriptionRow: {
+        id: 'sub-2',
+        plan_code: 'investor_enterprise',
+        status: 'active',
+        provider: 'paystack',
+        provider_subscription_code: 'plan:investor_enterprise:OSA_SUB_222',
+        current_period_start: pastIso,
+        current_period_end: pastIso,
+        cancel_at_period_end: false,
+      },
+      userRole: 'investor',
+    });
+    expect(expiredInvestor.isActive).toBe(false);
+    expect(expiredInvestor.isExpired).toBe(true);
+    expect(expiredInvestor.planId).toBe('free');
+    expect(expiredInvestor.limits.maxSavedOpportunities).toBe(5);
+    expect(expiredInvestor.limits.canExpressInterest).toBe(false);
+    expect(expiredInvestor.limits.canPurchasePremiumReports).toBe(false);
+
+    // Active Owner Growth (persisted via provider_subscription_code inside existing 0001 schema)
+    const activeOwnerGrowth = resolveEffectiveSubscription({
+      subscriptionRow: {
+        id: 'sub-3',
+        plan_code: 'investor_premium',
+        status: 'active',
+        provider: 'paystack',
+        provider_subscription_code: 'plan:owner_growth:OSA_SUB_333',
+        current_period_start: pastIso,
+        current_period_end: futureIso,
+        cancel_at_period_end: false,
+      },
+      userRole: 'owner',
+    });
+    expect(activeOwnerGrowth.isActive).toBe(true);
+    expect(activeOwnerGrowth.planId).toBe('owner_growth');
+    expect(activeOwnerGrowth.planLabel).toBe('Owner Growth');
+    expect(activeOwnerGrowth.limits.maxPublishedOpportunities).toBe(5);
+
+    // Unsubscribed Owner cannot publish until subscribed
+    const unsubscribedOwner = resolveEffectiveSubscription({
+      subscriptionRow: null,
+      userRole: 'owner',
+    });
+    expect(unsubscribedOwner.isActive).toBe(false);
+    expect(unsubscribedOwner.limits.maxPublishedOpportunities).toBe(0);
+  });
+
+  it('enforces role-to-plan matching and requires active paid Investor subscription for Premium Opportunity Reports', () => {
+    const futureIso = new Date(Date.now() + 10 * 24 * 60 * 60 * 1000).toISOString();
+    const freeInvestorSub = resolveEffectiveSubscription({
+      subscriptionRow: null,
+      userRole: 'investor',
+    });
+    const paidInvestorSub = resolveEffectiveSubscription({
+      subscriptionRow: {
+        id: 'sub-paid',
+        plan_code: 'investor_premium',
+        status: 'active',
+        provider: 'paystack',
+        provider_subscription_code: 'plan:investor_premium:OSA_SUB_999',
+        current_period_start: null,
+        current_period_end: futureIso,
+        cancel_at_period_end: false,
+      },
+      userRole: 'investor',
+    });
+    const ownerSub = resolveEffectiveSubscription({
+      subscriptionRow: {
+        id: 'sub-owner',
+        plan_code: 'investor_premium',
+        status: 'active',
+        provider: 'paystack',
+        provider_subscription_code: 'plan:owner_starter:OSA_SUB_888',
+        current_period_start: null,
+        current_period_end: futureIso,
+        cancel_at_period_end: false,
+      },
+      userRole: 'owner',
+    });
+
+    // Free Investor blocked from buying ₦15,000 Premium Report
+    const freeReportCheck = checkCatalogItemEligibility({
+      role: 'investor',
+      itemId: 'premium_report',
+      effectiveSubscription: freeInvestorSub,
+    });
+    expect(freeReportCheck.ok).toBe(false);
+    if (!freeReportCheck.ok) {
+      expect(freeReportCheck.status).toBe(403);
+      expect(freeReportCheck.code).toBe('SUBSCRIPTION_REQUIRED');
+    }
+
+    // Active Investor Premium allowed to purchase ₦15,000 Premium Report
+    expect(
+      checkCatalogItemEligibility({
+        role: 'investor',
+        itemId: 'premium_report',
+        effectiveSubscription: paidInvestorSub,
+      }).ok
+    ).toBe(true);
+
+    // Investor blocked from purchasing Owner plans
+    const invBuyingOwner = checkCatalogItemEligibility({
+      role: 'investor',
+      itemId: 'owner_growth',
+      effectiveSubscription: paidInvestorSub,
+    });
+    expect(invBuyingOwner.ok).toBe(false);
+
+    // Owner blocked from purchasing Investor plans or Premium Report
+    expect(
+      checkCatalogItemEligibility({
+        role: 'owner',
+        itemId: 'investor_premium',
+        effectiveSubscription: ownerSub,
+      }).ok
+    ).toBe(false);
+    expect(
+      checkCatalogItemEligibility({
+        role: 'owner',
+        itemId: 'premium_report',
+        effectiveSubscription: ownerSub,
+      }).ok
+    ).toBe(false);
+
+    // Owner allowed to purchase Owner plans
+    expect(
+      checkCatalogItemEligibility({
+        role: 'owner',
+        itemId: 'owner_enterprise',
+        effectiveSubscription: ownerSub,
+      }).ok
+    ).toBe(true);
+  });
+
+  it('reconciles verified Owner Growth Paystack payments into subscriptions without Migration 0005', async () => {
+    const db = createMockPaystackAdminDb();
+    const item = PAYSTACK_CATALOG.owner_growth;
+    const res = await reconcileVerifiedPaystackTransaction({
+      adminSupabase: db.adminClient,
+      transaction: {
+        reference: 'OSA_SUB_1733559999_owner01',
+        status: 'success',
+        domain: 'test',
+        amount: item.amountMinor,
+        currency: 'NGN',
+        metadata: {
+          user_id: VALID_UUID_1,
+          item_id: 'owner_growth',
+          purpose: 'subscription',
+          plan_code: 'investor_premium',
+        },
+      },
+      expectedUserId: VALID_UUID_1,
+      mode: 'test',
+    });
+
+    expect('error' in res).toBe(false);
+    if (!('error' in res)) {
+      expect(res.verified).toBe(true);
+      expect(res.itemId).toBe('owner_growth');
+      expect(res.planId).toBe('owner_growth');
+      expect(res.activated).toBe(true);
+    }
+    expect(db.subscriptions.length).toBe(1);
+    expect(db.subscriptions[0].provider_subscription_code).toBe(
+      'plan:owner_growth:OSA_SUB_1733559999_owner01'
+    );
+  });
+
+  it('enforces backend limits in server/app.ts and renders consistent transparency disclosures across Pricing, Dashboards, and Opportunity Details', () => {
+    const serverCode = readProjectFile('server/app.ts');
+    const pricingCode = readProjectFile('src/pages/MarketingPages.tsx');
+    const investorDash = readProjectFile('src/pages/InvestorDashboardPage.tsx');
+    const ownerDash = readProjectFile('src/pages/OwnerDashboardPage.tsx');
+    const detailsPage = readProjectFile('src/pages/OpportunityDetailsPage.tsx');
+
+    // Backend enforcement endpoints & gates
+    expect(serverCode).toContain('/api/payments/subscription/cancel');
+    expect(serverCode).toContain('/api/investor/saved-opportunities');
+    expect(serverCode).toContain('/api/investor/interest-requests');
+    expect(serverCode).toContain('checkCatalogItemEligibility');
+    expect(serverCode).toContain('REPORT_ALREADY_UNLOCKED');
+    expect(serverCode).toContain('PLAN_LIMIT_REACHED');
+
+    // UI transparency consistency across all 4 surfaces
+    expect(pricingCode).toContain('OWNER_PLANS');
+    expect(pricingCode).toContain('INVESTOR_PLANS');
+    expect(pricingCode).toContain('PREMIUM_REPORT_DEFINITION');
+    expect(pricingCode).toContain('BILLING_TRANSPARENCY_FAQ');
+    expect(pricingCode).toContain('PAYMENT_VS_INVESTMENT_DISCLAIMER');
+
+    expect(investorDash).toContain('Cancel at Period End');
+    expect(investorDash).toContain('My Unlocked Premium Opportunity Reports');
+    expect(investorDash).toContain('PAYMENT_VS_INVESTMENT_DISCLAIMER');
+
+    expect(ownerDash).toContain("id: 'billing'");
+    expect(ownerDash).toContain('Owner Billing &amp; Plan');
+    expect(ownerDash).toContain('Cancel at Period End');
+    expect(ownerDash).toContain('PAYMENT_VS_INVESTMENT_DISCLAIMER');
+
+    expect(detailsPage).toContain('PREMIUM_REPORT_DEFINITION');
+    expect(detailsPage).toContain('Premium Opportunity Report Unlocked (Permanent Access)');
+    expect(detailsPage).toContain('PAYMENT_VS_INVESTMENT_DISCLAIMER');
+
+    // Confirm Migration 0005 was not created
+    expect(
+      fs.existsSync(
+        path.join(process.cwd(), 'supabase/migrations/0005_scout_onboarding_and_idempotent_payments.sql')
+      )
+    ).toBe(false);
+  });
+});
+
 
 

@@ -1,24 +1,29 @@
 import React, { useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
-import { AIAnalysisData, Opportunity } from '../types';
+import { AccountRole, AIAnalysisData, Opportunity } from '../types';
 import { ROUTES } from '../lib/constants';
 import { requestOpportunityAnalysis } from '../services/ai';
+import { isLiveSupabaseEnabled } from '../lib/supabase/client';
 import { BrandLogo } from '../components/BrandLogo';
 
 interface AIAnalysisWorkspacePageProps {
   opportunities: Opportunity[];
+  currentRole?: AccountRole | null;
+  currentUserId?: string | null;
   onUpdateAnalysis: (opportunityId: string, analysis: AIAnalysisData) => void;
   onUpdateOpportunity: (opportunityId: string, updates: Partial<Opportunity>) => void;
 }
 
 export const AIAnalysisWorkspacePage: React.FC<AIAnalysisWorkspacePageProps> = ({
   opportunities,
+  currentRole = null,
+  currentUserId = null,
   onUpdateAnalysis,
   onUpdateOpportunity,
 }) => {
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
-  const paramOppId = searchParams.get('opportunity');
+  const paramOppId = searchParams.get('opportunity') || searchParams.get('id');
 
   const opportunity: Opportunity | undefined =
     opportunities.find((o) => o.id === paramOppId) ?? opportunities[0];
@@ -64,6 +69,11 @@ export const AIAnalysisWorkspacePage: React.FC<AIAnalysisWorkspacePageProps> = (
       </div>
     );
   }
+
+  const canManageOpportunity =
+    !isLiveSupabaseEnabled() ||
+    currentRole === 'admin' ||
+    (currentRole === 'owner' && Boolean(currentUserId) && opportunity.ownerId === currentUserId);
 
   const openEditor = () => {
     setEditTitle(opportunity.title);
@@ -250,23 +260,37 @@ export const AIAnalysisWorkspacePage: React.FC<AIAnalysisWorkspacePageProps> = (
               </p>
             </div>
 
-            <div className="flex flex-wrap items-center gap-3">
-              <button
-                type="button"
-                disabled={isRefreshing}
-                onClick={handleRefreshAnalysis}
-                className="flex-1 py-2.5 px-4 rounded border border-light-outline-variant bg-light-surface-container-lowest dark:bg-dark-surface-container text-light-on-surface dark:text-dark-on-surface hover:bg-light-surface-container font-body text-label-lg whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60"
-              >
-                {isRefreshing ? 'Analyzing...' : 'Refresh Analysis'}
-              </button>
-              <button
-                type="button"
-                onClick={openEditor}
-                className="flex-1 py-2.5 px-4 rounded bg-light-primary text-light-on-primary hover:bg-light-primary-container font-body text-label-lg whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                Edit Opportunity
-              </button>
-            </div>
+            {canManageOpportunity ? (
+              <div className="flex flex-wrap items-center gap-3">
+                <button
+                  type="button"
+                  disabled={isRefreshing}
+                  onClick={handleRefreshAnalysis}
+                  className="flex-1 py-2.5 px-4 rounded border border-light-outline-variant bg-light-surface-container-lowest dark:bg-dark-surface-container text-light-on-surface dark:text-dark-on-surface hover:bg-light-surface-container font-body text-label-lg whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60"
+                >
+                  {isRefreshing ? 'Analyzing...' : 'Refresh Analysis'}
+                </button>
+                <button
+                  type="button"
+                  onClick={openEditor}
+                  className="flex-1 py-2.5 px-4 rounded bg-light-primary text-light-on-primary hover:bg-light-primary-container font-body text-label-lg whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  Edit Opportunity
+                </button>
+              </div>
+            ) : (
+              <div className="flex items-center justify-between gap-3 pt-2">
+                <span className="font-body text-body-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                  Evaluations are managed by the opportunity owner and platform administrators.
+                </span>
+                <Link
+                  to={ROUTES.opportunityDetails(opportunity.id)}
+                  className="py-2 px-4 rounded border border-light-outline-variant bg-light-surface-container-lowest dark:bg-dark-surface-container text-light-on-surface dark:text-dark-on-surface hover:bg-light-surface-container font-body text-label-md whitespace-nowrap shrink-0"
+                >
+                  Back to Opportunity
+                </Link>
+              </div>
+            )}
           </section>
         </div>
       </main>

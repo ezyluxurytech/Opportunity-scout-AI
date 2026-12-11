@@ -19,6 +19,7 @@ import {
   InterestRequest,
   Opportunity,
   PlatformUser,
+  UserNotification,
   UserProfile,
   VerificationStatus,
 } from './types';
@@ -41,7 +42,6 @@ import {
 import { OwnerDashboardPage } from './pages/OwnerDashboardPage';
 import { InvestorDashboardPage } from './pages/InvestorDashboardPage';
 import { AdminDashboardPage } from './pages/AdminDashboardPage';
-import { ScoutDashboardPage } from './pages/ScoutDashboardPage';
 import { AIAnalysisWorkspacePage } from './pages/AIAnalysisWorkspacePage';
 import { MessagesPage } from './pages/MessagesPage';
 import { SharedScreensPage } from './pages/SharedScreensPage';
@@ -52,27 +52,35 @@ import {
   isLiveSupabaseEnabled,
 } from './lib/supabase/client';
 import {
-  createLiveInterestRequest,
   createLiveOpportunity,
   decideLiveInterestRequest,
   fetchLiveConversations,
   fetchLiveInterestRequests,
+  fetchLiveNotifications,
   fetchLiveOpportunities,
   fetchLivePlatformUsers,
   fetchLiveSavedOpportunityIds,
   loadCurrentLiveAuthProfile,
+  markLiveNotificationRead,
   sendLiveMessage,
   signOutLiveUser,
   toggleLivePlatformUserStatus,
-  toggleLiveSavedOpportunity,
   updateLiveInvestorFocusSectors,
   updateLiveOpportunity,
   updateLiveOpportunityVerification,
   updateLiveUserProfile,
+  uploadMessageAttachment,
   uploadOpportunityCover,
   uploadOpportunityDocument,
   uploadUserAvatar,
 } from './services/supabaseData';
+import {
+  createInterestRequestViaApi,
+  fetchSubscriptionWithEntitlements,
+  saveInvestorOpportunityViaApi,
+  unsaveInvestorOpportunityViaApi,
+  type UserEntitlements,
+} from './services/payments';
 
 const ScrollToTop: React.FC = () => {
   const { pathname } = useLocation();
@@ -113,6 +121,9 @@ export default function App() {
   const [platformUsers, setPlatformUsers] = useState<PlatformUser[]>(
     initialLiveMode ? [] : INITIAL_USERS
   );
+  const [notifications, setNotifications] = useState<UserNotification[]>([]);
+  const [entitlements, setEntitlements] = useState<UserEntitlements | null>(null);
+  const [workspaceNotice, setWorkspaceNotice] = useState<string | null>(null);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -160,23 +171,36 @@ export default function App() {
           }
 
           // Isolate secondary workspace queries so a transient data fetch error
-          // never logs out a valid authenticated Investor, Owner, Scout, or Admin session.
+          // never logs out a valid authenticated Investor, Owner, or Admin session.
           try {
             const liveOpps = await fetchLiveOpportunities(client);
             if (!active) return;
             setOpportunities(liveOpps);
 
             if (liveProfile) {
-              const [liveSaved, liveInterests, liveConvs] = await Promise.all([
+              const [liveSaved, liveInterests, liveConvs, liveSub, liveNotes] = await Promise.all([
                 fetchLiveSavedOpportunityIds(client, liveProfile.id),
                 fetchLiveInterestRequests(client, liveOpps),
                 fetchLiveConversations(client, liveProfile.id, liveOpps),
+                fetchSubscriptionWithEntitlements(),
+                fetchLiveNotifications(client, liveProfile.id),
               ]);
 
               if (!active) return;
               setSavedIds(liveSaved);
               setInterestRequests(liveInterests);
               setConversations(liveConvs);
+              setNotifications(liveNotes);
+              setEntitlements(liveSub.entitlements);
+              if (liveSub.entitlements?.planLabel) {
+                setUserProfiles((prev) => ({
+                  ...prev,
+                  [liveProfile!.role]: {
+                    ...prev[liveProfile!.role],
+                    plan: liveSub.entitlements!.planLabel,
+                  },
+                }));
+              }
               setActiveConversationId((prev) =>
                 liveConvs.some((c) => c.id === prev) ? prev : liveConvs[0]?.id ?? ''
               );
@@ -193,8 +217,10 @@ export default function App() {
               setSavedIds([]);
               setInterestRequests([]);
               setConversations([]);
+              setNotifications([]);
               setActiveConversationId('');
               setPlatformUsers([]);
+              setEntitlements(null);
             }
           } catch (err) {
             console.error('Supabase workspace data sync error:', err instanceof Error ? err.message : 'Unknown error');
@@ -212,7 +238,7 @@ export default function App() {
           // INITIAL_SESSION was already handled above
           if (event === 'INITIAL_SESSION') return;
           // While AuthCallbackPage is exchanging the OAuth code and applying single-use role onboarding,
-          // defer refreshing until onboarding finishes so a new Owner/Scout does not briefly hydrate as Investor.
+          // defer refreshing until onboarding finishes so a new Owner does not briefly hydrate as Investor.
           if (window.location.pathname === ROUTES.authCallback && event !== 'SIGNED_OUT') {
             return;
           }
@@ -237,13 +263,31 @@ export default function App() {
   const activeUser: UserProfile = currentRole ? userProfiles[currentRole] : userProfiles.investor;
 
   const handleToggleSave = (oppId: string) => {
+    setWorkspaceNotice(null);
+    if (isLiveSupabaseEnabled() && !currentUserId) {
+      setWorkspaceNotice('Please sign in with an Investor account to save opportunities to your watchlist.');
+      return;
+    }
     const currentlySaved = savedIds.includes(oppId);
     setSavedIds((prev) =>
       currentlySaved ? prev.filter((id) => id !== oppId) : [...prev, oppId]
     );
     const client = getSupabaseBrowserClient();
     if (client && currentUserId) {
-      void toggleLiveSavedOpportunity(client, currentUserId, oppId, currentlySaved);
+      const action = currentlySaved
+        ? unsaveInvestorOpportunityViaApi(oppId)
+        : saveInvestorOpportunityViaApi(oppId);
+      void action.catch((err: unknown) => {
+        // Revert optimistic update if backend plan limit or validation rejected the save
+        setSavedIds((prev) =>
+          currentlySaved ? [...prev, oppId] : prev.filter((id) => id !== oppId)
+        );
+        setWorkspaceNotice(
+          err instanceof Error
+            ? err.message
+            : 'Unable to update saved opportunities right now.'
+        );
+      });
     }
   };
 
@@ -282,25 +326,34 @@ export default function App() {
     setCurrentUserId(null);
     setCurrentRole(null);
     setUserProfiles(DEFAULT_USER_PROFILES);
+    setEntitlements(null);
+    setWorkspaceNotice(null);
     if (isLiveSupabaseEnabled()) {
       setSavedIds([]);
       setInterestRequests([]);
       setConversations([]);
+      setNotifications([]);
       setActiveConversationId('');
       setPlatformUsers([]);
       void signOutLiveUser();
     }
   };
 
-  const handleExpressInterest = (oppId: string, ticketSize: string, message: string) => {
+  const handleExpressInterest = async (
+    oppId: string,
+    ticketSize: string,
+    message: string
+  ): Promise<void> => {
     const opp = opportunities.find((o) => o.id === oppId);
     if (!opp) return;
 
     const client = getSupabaseBrowserClient();
     if (client && currentUserId) {
-      void createLiveInterestRequest(client, currentUserId, oppId, ticketSize, message).catch(
-        (err) => console.error('Interest request error:', err instanceof Error ? err.message : err)
-      );
+      await createInterestRequestViaApi({
+        opportunityId: oppId,
+        ticketSize,
+        message,
+      });
     }
 
     const newReq: InterestRequest = {
@@ -346,14 +399,52 @@ export default function App() {
   };
 
   const handleUpdateInterestStatus = (reqId: string, status: 'Accepted' | 'Declined') => {
+    const previousRequest = interestRequests.find((r) => r.id === reqId);
+    setWorkspaceNotice(null);
     setInterestRequests((prev) =>
       prev.map((r) => (r.id === reqId ? { ...r, status } : r))
     );
     const client = getSupabaseBrowserClient();
     if (client && currentUserId) {
-      void decideLiveInterestRequest(client, reqId, status).catch((err) =>
-        console.error('Decision error:', err instanceof Error ? err.message : err)
-      );
+      void decideLiveInterestRequest(client, reqId, status)
+        .then(async () => {
+          if (status === 'Accepted') {
+            const refreshedConvs = await fetchLiveConversations(client, currentUserId, opportunities);
+            setConversations(refreshedConvs);
+            if (refreshedConvs[0]) {
+              setActiveConversationId((prev) => prev || refreshedConvs[0].id);
+            }
+          }
+        })
+        .catch((err: unknown) => {
+          if (previousRequest) {
+            setInterestRequests((prev) =>
+              prev.map((r) => (r.id === reqId ? previousRequest : r))
+            );
+          }
+          setWorkspaceNotice(
+            err instanceof Error
+              ? err.message
+              : 'Unable to update this interest request right now.'
+          );
+        });
+    }
+  };
+
+  const handleMarkNotificationRead = (notificationId: string) => {
+    setNotifications((prev) =>
+      prev.map((n) => (n.id === notificationId ? { ...n, isRead: true } : n))
+    );
+    const client = getSupabaseBrowserClient();
+    if (client && currentUserId) {
+      void markLiveNotificationRead(client, notificationId).catch((err: unknown) => {
+        setNotifications((prev) =>
+          prev.map((n) => (n.id === notificationId ? { ...n, isRead: false } : n))
+        );
+        setWorkspaceNotice(
+          err instanceof Error ? err.message : 'Unable to mark notification as read.'
+        );
+      });
     }
   };
 
@@ -411,31 +502,52 @@ export default function App() {
   };
 
   const handleUpdateOpportunity = (oppId: string, updates: Partial<Opportunity>) => {
+    const previousOpp = opportunities.find((o) => o.id === oppId);
+    setWorkspaceNotice(null);
     setOpportunities((prev) =>
       prev.map((o) => (o.id === oppId ? { ...o, ...updates } : o))
     );
     const client = getSupabaseBrowserClient();
     if (client && currentUserId) {
-      void updateLiveOpportunity(client, oppId, updates).catch((err) =>
-        console.error('Update opportunity error:', err instanceof Error ? err.message : err)
-      );
+      void updateLiveOpportunity(client, oppId, updates).catch((err: unknown) => {
+        if (previousOpp) {
+          setOpportunities((prev) => prev.map((o) => (o.id === oppId ? previousOpp : o)));
+        }
+        setWorkspaceNotice(
+          err instanceof Error ? err.message : 'Unable to save opportunity updates right now.'
+        );
+      });
     }
   };
 
   const handleUpdateVerification = (oppId: string, status: VerificationStatus) => {
+    const previousOpp = opportunities.find((o) => o.id === oppId);
+    setWorkspaceNotice(null);
     setOpportunities((prev) =>
       prev.map((o) => (o.id === oppId ? { ...o, verification: status } : o))
     );
     const client = getSupabaseBrowserClient();
     if (client && currentUserId && currentRole === 'admin') {
-      void updateLiveOpportunityVerification(client, currentUserId, oppId, status).catch((err) =>
-        console.error('Verification error:', err instanceof Error ? err.message : err)
+      void updateLiveOpportunityVerification(client, currentUserId, oppId, status).catch(
+        (err: unknown) => {
+          if (previousOpp) {
+            setOpportunities((prev) => prev.map((o) => (o.id === oppId ? previousOpp : o)));
+          }
+          setWorkspaceNotice(
+            err instanceof Error ? err.message : 'Unable to update verification status.'
+          );
+        }
       );
     }
   };
 
   const handleToggleUserStatus = (userId: string) => {
+    if (currentUserId && userId === currentUserId) {
+      setWorkspaceNotice('Administrators cannot suspend their own active account.');
+      return;
+    }
     const target = platformUsers.find((u) => u.id === userId);
+    setWorkspaceNotice(null);
     setPlatformUsers((prev) =>
       prev.map((u) =>
         u.id === userId
@@ -445,8 +557,13 @@ export default function App() {
     );
     const client = getSupabaseBrowserClient();
     if (client && currentUserId && currentRole === 'admin' && target) {
-      void toggleLivePlatformUserStatus(client, currentUserId, userId, target.status).catch((err) =>
-        console.error('User status update error:', err instanceof Error ? err.message : err)
+      void toggleLivePlatformUserStatus(client, currentUserId, userId, target.status).catch(
+        (err: unknown) => {
+          setPlatformUsers((prev) => prev.map((u) => (u.id === userId ? target : u)));
+          setWorkspaceNotice(
+            err instanceof Error ? err.message : 'Unable to update user account status.'
+          );
+        }
       );
     }
   };
@@ -507,8 +624,14 @@ export default function App() {
     return avatarUrl;
   };
 
-  const handleSendMessage = (conversationId: string, text: string, attachment?: string) => {
+  const handleSendMessage = async (
+    conversationId: string,
+    text: string,
+    attachment?: { fileName: string; file?: File | null }
+  ): Promise<void> => {
+    const tempId = `msg-${Date.now()}`;
     const time = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    setWorkspaceNotice(null);
     setConversations((prev) =>
       prev.map((c) =>
         c.id === conversationId
@@ -517,23 +640,76 @@ export default function App() {
               messages: [
                 ...c.messages,
                 {
-                  id: `msg-${Date.now()}`,
+                  id: tempId,
                   sender: 'me',
                   senderName: activeUser.name,
                   text,
                   timestamp: time,
-                  attachment,
+                  attachment: attachment?.fileName,
                 },
               ],
             }
           : c
       )
     );
+
     const client = getSupabaseBrowserClient();
     if (client && currentUserId) {
-      void sendLiveMessage(client, conversationId, currentUserId, text).catch((err) =>
-        console.error('Send message error:', err instanceof Error ? err.message : err)
-      );
+      try {
+        const persistedMsgId = await sendLiveMessage(client, conversationId, currentUserId, text);
+        if (persistedMsgId && attachment?.file) {
+          const uploaded = await uploadMessageAttachment(
+            client,
+            conversationId,
+            persistedMsgId,
+            currentUserId,
+            attachment.file
+          );
+          setConversations((prev) =>
+            prev.map((c) =>
+              c.id === conversationId
+                ? {
+                    ...c,
+                    messages: c.messages.map((m) =>
+                      m.id === tempId
+                        ? {
+                            ...m,
+                            id: persistedMsgId,
+                            attachment: uploaded.fileName,
+                            attachmentId: uploaded.id,
+                          }
+                        : m
+                    ),
+                  }
+                : c
+            )
+          );
+        } else if (persistedMsgId) {
+          setConversations((prev) =>
+            prev.map((c) =>
+              c.id === conversationId
+                ? {
+                    ...c,
+                    messages: c.messages.map((m) =>
+                      m.id === tempId ? { ...m, id: persistedMsgId } : m
+                    ),
+                  }
+                : c
+            )
+          );
+        }
+      } catch (err: unknown) {
+        setConversations((prev) =>
+          prev.map((c) =>
+            c.id === conversationId
+              ? { ...c, messages: c.messages.filter((m) => m.id !== tempId) }
+              : c
+          )
+        );
+        setWorkspaceNotice(
+          err instanceof Error ? err.message : 'Unable to send message right now.'
+        );
+      }
     }
   };
 
@@ -594,12 +770,17 @@ export default function App() {
     }));
   };
 
-  const handlePlanVerified = (plan: UserProfile['plan']) => {
-    const roleKey = currentRole ?? 'investor';
-    setUserProfiles((prev) => ({
-      ...prev,
-      [roleKey]: { ...prev[roleKey], plan },
-    }));
+  const handlePlanVerified = (plan: UserProfile['plan'] | null) => {
+    if (plan) {
+      const roleKey = currentRole ?? 'investor';
+      setUserProfiles((prev) => ({
+        ...prev,
+        [roleKey]: { ...prev[roleKey], plan },
+      }));
+    }
+    if (isLiveSupabaseEnabled() && refreshWorkspaceRef.current) {
+      void refreshWorkspaceRef.current();
+    }
   };
 
   const isAuthenticated = Boolean(currentUserId || (!isLiveSupabaseEnabled() && currentRole));
@@ -607,6 +788,21 @@ export default function App() {
   return (
     <>
       <ScrollToTop />
+      {workspaceNotice && (
+        <div
+          role="alert"
+          className="fixed bottom-4 right-4 z-50 max-w-md rounded-md border border-light-error bg-light-error-container text-light-on-error-container px-4 py-3 shadow-lg flex items-start justify-between gap-3 text-body-sm"
+        >
+          <span>{workspaceNotice}</span>
+          <button
+            type="button"
+            onClick={() => setWorkspaceNotice(null)}
+            className="font-semibold underline shrink-0 cursor-pointer"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
       <Routes>
         {/* PUBLIC ROUTES */}
         <Route
@@ -638,6 +834,8 @@ export default function App() {
               opportunities={opportunities}
               savedIds={savedIds}
               isAuthenticated={isAuthenticated}
+              currentRole={currentRole}
+              entitlements={entitlements}
               onToggleSave={handleToggleSave}
               onExpressInterest={handleExpressInterest}
             />
@@ -716,6 +914,8 @@ export default function App() {
           element={
             <AIAnalysisWorkspacePage
               opportunities={opportunities}
+              currentRole={currentRole}
+              currentUserId={currentUserId}
               onUpdateAnalysis={handleUpdateAnalysis}
               onUpdateOpportunity={handleUpdateOpportunity}
             />
@@ -742,11 +942,15 @@ export default function App() {
                 currentUserId={currentUserId}
                 opportunities={opportunities}
                 interestRequests={interestRequests}
+                notifications={notifications}
                 connectionsCount={conversations.length}
+                entitlements={entitlements}
                 darkMode={darkMode}
                 onToggleDarkMode={() => setDarkMode((prev) => !prev)}
                 onAddOpportunity={handleAddOpportunity}
+                onUpdateOpportunity={handleUpdateOpportunity}
                 onUpdateInterestStatus={handleUpdateInterestStatus}
+                onMarkNotificationRead={handleMarkNotificationRead}
                 onUpdateProfile={(updates) => handleUpdateProfile('owner', updates)}
                 onUploadAvatar={(file) => handleUploadAvatar('owner', file)}
                 onSwitchRole={handleSwitchRole}
@@ -765,30 +969,15 @@ export default function App() {
                 opportunities={opportunities}
                 savedIds={savedIds}
                 interestRequests={interestRequests}
+                notifications={notifications}
+                entitlements={entitlements}
                 darkMode={darkMode}
                 onToggleDarkMode={() => setDarkMode((prev) => !prev)}
                 onUpdatePreferences={handleUpdatePreferences}
                 onToggleSave={handleToggleSave}
+                onMarkNotificationRead={handleMarkNotificationRead}
                 onUpdateProfile={(updates) => handleUpdateProfile('investor', updates)}
                 onUploadAvatar={(file) => handleUploadAvatar('investor', file)}
-                onSwitchRole={handleSwitchRole}
-                onLogout={handleLogout}
-              />
-            </ProtectedRoute>
-          }
-        />
-
-        <Route
-          path={ROUTES.scout}
-          element={
-            <ProtectedRoute currentRole={currentRole} allowedRoles={['scout', 'admin']} isLoading={authHydrating}>
-              <ScoutDashboardPage
-                user={userProfiles.scout}
-                opportunities={opportunities}
-                darkMode={darkMode}
-                onToggleDarkMode={() => setDarkMode((prev) => !prev)}
-                onUpdateProfile={(updates) => handleUpdateProfile('scout', updates)}
-                onUploadAvatar={(file) => handleUploadAvatar('scout', file)}
                 onSwitchRole={handleSwitchRole}
                 onLogout={handleLogout}
               />
@@ -802,6 +991,7 @@ export default function App() {
             <ProtectedRoute currentRole={currentRole} allowedRoles={['admin']} isLoading={authHydrating}>
               <AdminDashboardPage
                 user={userProfiles.admin}
+                currentUserId={currentUserId}
                 opportunities={opportunities}
                 platformUsers={platformUsers}
                 darkMode={darkMode}

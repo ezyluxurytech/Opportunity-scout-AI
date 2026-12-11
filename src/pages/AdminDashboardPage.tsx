@@ -3,11 +3,13 @@ import { useNavigate } from 'react-router-dom';
 import { IMAGES } from '../data/seed';
 import { AccountRole, Opportunity, PlatformUser, UserProfile, VerificationStatus } from '../types';
 import { ROUTES } from '../lib/constants';
+import { isLiveSupabaseEnabled } from '../lib/supabase/client';
 import { DashboardSidebar, SidebarNavItem } from '../components/DashboardSidebar';
 import { ProfileSettingsPanel, ProfileUpdatePayload } from '../components/ProfileSettingsPanel';
 
 interface AdminDashboardPageProps {
   user: UserProfile;
+  currentUserId?: string | null;
   opportunities: Opportunity[];
   platformUsers: PlatformUser[];
   darkMode: boolean;
@@ -22,6 +24,7 @@ interface AdminDashboardPageProps {
 
 export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
   user,
+  currentUserId = null,
   opportunities,
   platformUsers,
   darkMode,
@@ -34,10 +37,12 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
   onLogout,
 }) => {
   const navigate = useNavigate();
+  const liveSupabase = isLiveSupabaseEnabled();
   const [activeNav, setActiveNav] = useState('overview');
   const [userSearch, setUserSearch] = useState('');
 
   const pendingQueue = opportunities.filter((o) => o.verification !== 'Verified');
+  const verifiedCount = opportunities.filter((o) => o.verification === 'Verified').length;
 
   const navItems: SidebarNavItem[] = [
     { id: 'overview', label: 'Overview', icon: 'dashboard' },
@@ -75,7 +80,9 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
               Platform Overview
             </h1>
             <p className="font-body text-body-sm text-light-on-surface-variant mt-1">
-              Phase 1 protected governance workspace (showing local sample records).
+              {liveSupabase
+                ? 'Protected administrator governance workspace connected to live platform records.'
+                : 'Protected governance workspace (preview mode using local sample records).'}
             </p>
           </header>
 
@@ -85,13 +92,17 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
               <p className="font-headline text-headline-lg text-light-on-surface dark:text-dark-on-surface tabular-nums">
                 {platformUsers.length}
               </p>
-              <p className="font-body text-body-sm text-light-on-surface-variant">Sample Users</p>
+              <p className="font-body text-body-sm text-light-on-surface-variant">
+                {liveSupabase ? 'Registered Users' : 'Sample Users'}
+              </p>
             </article>
             <article className="bg-light-surface-container-lowest dark:bg-dark-surface-container border border-light-outline-variant rounded-md p-5 flex flex-col gap-1 h-full">
               <p className="font-headline text-headline-lg text-light-on-surface dark:text-dark-on-surface tabular-nums">
                 {opportunities.length}
               </p>
-              <p className="font-body text-body-sm text-light-on-surface-variant">Sample Listings</p>
+              <p className="font-body text-body-sm text-light-on-surface-variant">
+                {liveSupabase ? 'Total Opportunities' : 'Sample Listings'}
+              </p>
             </article>
             <article className="bg-light-surface-container-lowest dark:bg-dark-surface-container border border-light-outline-variant rounded-md p-5 flex flex-col gap-1 h-full">
               <p className="font-headline text-headline-lg text-light-primary dark:text-dark-primary tabular-nums">
@@ -100,8 +111,12 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
               <p className="font-body text-body-sm text-light-on-surface-variant">In Review Queue</p>
             </article>
             <article className="bg-light-surface-container-lowest dark:bg-dark-surface-container border border-light-outline-variant rounded-md p-5 flex flex-col gap-1 h-full">
-              <p className="font-headline text-headline-lg text-success tabular-nums">Phase 1</p>
-              <p className="font-body text-body-sm text-light-on-surface-variant">Foundation Build</p>
+              <p className="font-headline text-headline-lg text-success tabular-nums">
+                {liveSupabase ? verifiedCount : 'Preview'}
+              </p>
+              <p className="font-body text-body-sm text-light-on-surface-variant">
+                {liveSupabase ? 'Verified Listings' : 'Local Mode'}
+              </p>
             </article>
           </section>
 
@@ -186,7 +201,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
         <section className="flex flex-col gap-5">
           <h1 className="font-headline text-headline-lg">Verification Review Queue</h1>
           {pendingQueue.length === 0 ? (
-            <div className="bg-light-surface-container-lowest border border-light-outline-variant rounded-md p-8 text-center">
+            <div className="bg-light-surface-container-lowest dark:bg-dark-surface-container border border-light-outline-variant rounded-md p-8 text-center">
               <p className="text-title-md">All submitted opportunities have been verified.</p>
             </div>
           ) : (
@@ -269,13 +284,19 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                       </span>
                     </td>
                     <td className="py-3 px-4 text-right">
-                      <button
-                        type="button"
-                        onClick={() => onToggleUserStatus(u.id)}
-                        className="px-3 py-1.5 rounded border border-light-outline-variant text-label-md cursor-pointer"
-                      >
-                        {u.status === 'Active' ? 'Suspend' : 'Activate'}
-                      </button>
+                      {currentUserId && u.id === currentUserId ? (
+                        <span className="px-3 py-1.5 rounded border border-light-outline-variant text-label-md text-light-on-surface-variant inline-block">
+                          Current Admin
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => onToggleUserStatus(u.id)}
+                          className="px-3 py-1.5 rounded border border-light-outline-variant text-label-md cursor-pointer"
+                        >
+                          {u.status === 'Active' ? 'Suspend' : 'Activate'}
+                        </button>
+                      )}
                     </td>
                   </tr>
                 ))}

@@ -941,9 +941,10 @@ describe('Role-Based Registration, OAuth Onboarding, Routing & Admin Preservatio
     expect(sql0001).toContain('provider_reference TEXT NOT NULL UNIQUE');
     expect(sql0001).toContain('webhook_event_id TEXT UNIQUE');
 
-    // Backend paystack reconciler handles concurrent 23505 unique-constraint conflicts idempotently
+    // Backend paystack reconciler handles concurrent 23505 unique-constraint conflicts & conditional claims idempotently
     const paystackBackend = readProjectFile('server/paystack.ts');
-    expect(paystackBackend).toContain("upsertErr?.code === '23505'");
+    expect(paystackBackend).toContain("insertErr?.code === '23505'");
+    expect(paystackBackend).toContain(".neq('status', 'succeeded')");
   });
 
   it('enforces consistent OpportunityScout branding, tagline, and marketplace description with zero OpportunityScout AI remnants', async () => {

@@ -6,6 +6,14 @@ import type {
   DbSubscriptionStatus,
 } from '../lib/supabase/database.types';
 
+import type {
+  PaidCatalogItemId,
+  PlanDisplayLabel,
+  PlanLimits,
+  PlanRoleCategory,
+  SubscriptionPlanId,
+} from '../lib/plans';
+
 /**
  * Paystack Client Service (Sole Payment Gateway — Browser Side)
  *
@@ -17,7 +25,7 @@ import type {
  */
 
 export type PaymentProvider = 'paystack';
-export type PaystackCatalogItemId = 'investor_premium' | 'investor_enterprise' | 'premium_report';
+export type PaystackCatalogItemId = PaidCatalogItemId;
 
 export type PaystackVerificationState =
   | 'succeeded'
@@ -33,8 +41,10 @@ export interface PaystackVerificationResult {
   verified: boolean;
   paymentStatus: PaystackVerificationState;
   reference: string;
+  itemId?: PaystackCatalogItemId;
   purpose: DbPaymentPurpose;
   planCode: DbSubscriptionPlan | null;
+  planId?: SubscriptionPlanId | null;
   itemLabel: string;
   amountMinor: number;
   currency: string;
@@ -146,8 +156,10 @@ export function clearPendingPaystackPayment(): void {
 export interface PaystackCatalogItem {
   id: PaystackCatalogItemId;
   label: string;
+  roleCategory?: PlanRoleCategory;
   purpose: DbPaymentPurpose;
   planCode?: Exclude<DbSubscriptionPlan, 'free'>;
+  planId?: SubscriptionPlanId;
   amountMinor: number;
   currency: string;
   billingInterval: 'monthly' | 'one_time';
@@ -166,6 +178,8 @@ export interface BillingHistoryRecord {
   id: string;
   provider: 'paystack' | 'manual';
   purpose: DbPaymentPurpose;
+  itemId?: PaystackCatalogItemId | null;
+  itemLabel?: string;
   providerReference: string;
   amountMinor: number;
   currency: string;
@@ -177,12 +191,31 @@ export interface BillingHistoryRecord {
 
 export interface SubscriptionSummary {
   id: string;
+  planId?: SubscriptionPlanId | null;
+  planLabel?: PlanDisplayLabel;
   planCode: DbSubscriptionPlan;
-  status: DbSubscriptionStatus;
+  status: DbSubscriptionStatus | 'expired';
   provider: 'paystack' | 'manual';
   currentPeriodStart: string | null;
   currentPeriodEnd: string | null;
   cancelAtPeriodEnd: boolean;
+  canceledAt?: string | null;
+  isActive?: boolean;
+  isExpired?: boolean;
+}
+
+export interface UserEntitlements {
+  planId: SubscriptionPlanId | null;
+  planLabel: PlanDisplayLabel;
+  isActiveSubscription: boolean;
+  isExpired: boolean;
+  limits: PlanLimits;
+  unlockedReportOpportunityIds: string[];
+}
+
+export interface SubscriptionWithEntitlements {
+  subscription: SubscriptionSummary | null;
+  entitlements: UserEntitlements | null;
 }
 
 export function formatPaystackAmount(amountMinor: number, currency = 'NGN'): string {
@@ -222,8 +255,10 @@ export async function fetchPaystackCatalog(): Promise<{
         {
           id: 'investor_premium',
           label: 'Investor Premium Subscription',
+          roleCategory: 'investor',
           purpose: 'subscription',
           planCode: 'investor_premium',
+          planId: 'investor_premium',
           amountMinor: 2_500_000,
           currency: 'NGN',
           billingInterval: 'monthly',
@@ -231,15 +266,51 @@ export async function fetchPaystackCatalog(): Promise<{
         {
           id: 'investor_enterprise',
           label: 'Investor Enterprise Subscription',
+          roleCategory: 'investor',
           purpose: 'subscription',
           planCode: 'investor_enterprise',
+          planId: 'investor_enterprise',
           amountMinor: 10_000_000,
           currency: 'NGN',
           billingInterval: 'monthly',
         },
         {
+          id: 'owner_starter',
+          label: 'Owner Starter Subscription',
+          roleCategory: 'owner',
+          purpose: 'subscription',
+          planCode: 'investor_premium',
+          planId: 'owner_starter',
+          amountMinor: 1_500_000,
+          currency: 'NGN',
+          billingInterval: 'monthly',
+        },
+        {
+          id: 'owner_growth',
+          label: 'Owner Growth Subscription',
+          roleCategory: 'owner',
+          purpose: 'subscription',
+          planCode: 'investor_premium',
+          planId: 'owner_growth',
+          amountMinor: 3_500_000,
+          currency: 'NGN',
+          billingInterval: 'monthly',
+        },
+        {
+          id: 'owner_enterprise',
+          label: 'Owner Enterprise Subscription',
+          roleCategory: 'owner',
+          purpose: 'subscription',
+          planCode: 'investor_enterprise',
+          planId: 'owner_enterprise',
+          amountMinor: 7_500_000,
+          currency: 'NGN',
+          billingInterval: 'monthly',
+        },
+        {
           id: 'premium_report',
-          label: 'Premium Opportunity Due-Diligence Report',
+          label: 'Premium Opportunity Report',
+          roleCategory: 'investor',
           purpose: 'premium_report',
           amountMinor: 1_500_000,
           currency: 'NGN',
@@ -266,13 +337,50 @@ export async function fetchPaystackGatewayStatus(): Promise<PaystackGatewayStatu
   return res.json();
 }
 
-export async function fetchCurrentSubscription(): Promise<SubscriptionSummary | null> {
+export async function fetchSubscriptionWithEntitlements(): Promise<SubscriptionWithEntitlements> {
   const headers = await getBearerAuthHeaders();
-  if (!headers.Authorization) return null;
+  if (!headers.Authorization) {
+    return { subscription: null, entitlements: null };
+  }
   const res = await fetch('/api/payments/subscription', { headers, cache: 'no-store' });
-  if (!res.ok) return null;
-  const data = (await res.json()) as { subscription: SubscriptionSummary | null };
+  if (!res.ok) {
+    return { subscription: null, entitlements: null };
+  }
+  const data = (await res.json()) as SubscriptionWithEntitlements;
+  return {
+    subscription: data.subscription ?? null,
+    entitlements: data.entitlements ?? null,
+  };
+}
+
+export async function fetchCurrentSubscription(): Promise<SubscriptionSummary | null> {
+  const data = await fetchSubscriptionWithEntitlements();
   return data.subscription;
+}
+
+export async function cancelCurrentSubscription(): Promise<{
+  cancelled: boolean;
+  cancelAtPeriodEnd: boolean;
+  currentPeriodEnd: string | null;
+  message: string;
+}> {
+  const headers = await getBearerAuthHeaders();
+  if (!headers.Authorization) {
+    throw new Error('Please sign in to manage your subscription.');
+  }
+  const res = await fetch('/api/payments/subscription/cancel', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...headers,
+    },
+    cache: 'no-store',
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.error || 'Unable to schedule subscription cancellation right now.');
+  }
+  return data;
 }
 
 export async function fetchBillingHistory(): Promise<BillingHistoryRecord[]> {
@@ -282,6 +390,103 @@ export async function fetchBillingHistory(): Promise<BillingHistoryRecord[]> {
   if (!res.ok) return [];
   const data = (await res.json()) as { records: BillingHistoryRecord[] };
   return data.records ?? [];
+}
+
+export async function saveInvestorOpportunityViaApi(opportunityId: string): Promise<void> {
+  const headers = await getBearerAuthHeaders();
+  if (!headers.Authorization) {
+    throw new Error('Please sign in to save opportunities.');
+  }
+  const res = await fetch('/api/investor/saved-opportunities', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...headers,
+    },
+    body: JSON.stringify({ opportunityId }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.error || 'Unable to save this opportunity.');
+  }
+}
+
+export async function unsaveInvestorOpportunityViaApi(opportunityId: string): Promise<void> {
+  const headers = await getBearerAuthHeaders();
+  if (!headers.Authorization) {
+    throw new Error('Please sign in to update saved opportunities.');
+  }
+  const res = await fetch(`/api/investor/saved-opportunities/${encodeURIComponent(opportunityId)}`, {
+    method: 'DELETE',
+    headers,
+  });
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({}));
+    throw new Error(data.error || 'Unable to remove saved opportunity.');
+  }
+}
+
+export async function createInterestRequestViaApi(params: {
+  opportunityId: string;
+  ticketSize: string;
+  message: string;
+}): Promise<{ id: string; opportunityId: string; status: string }> {
+  const headers = await getBearerAuthHeaders();
+  if (!headers.Authorization) {
+    throw new Error('Please sign in as an Investor to express interest.');
+  }
+  const res = await fetch('/api/investor/interest-requests', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...headers,
+    },
+    body: JSON.stringify(params),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.error || 'Unable to submit your interest request.');
+  }
+  return data;
+}
+
+export interface UnlockedPremiumReport {
+  opportunityId: string;
+  title: string;
+  unlocked: boolean;
+  permanentAccess: boolean;
+  paymentReference: string | null;
+  unlockedAt: string | null;
+  executiveSummary: string;
+  investmentThesis: string;
+  riskConsiderations: string[];
+  missingInformation: string[];
+  reviewQuestions: string[];
+  keyMetrics: { label: string; value: string }[];
+  milestones: { phase?: string; title?: string; status: string; date: string }[];
+  analysisDate: string | null;
+  disclaimer: string;
+}
+
+export async function fetchUnlockedPremiumReport(
+  opportunityId: string
+): Promise<UnlockedPremiumReport> {
+  const headers = await getBearerAuthHeaders();
+  if (!headers.Authorization) {
+    throw new Error('Please sign in to access your unlocked Premium Opportunity Report.');
+  }
+  const res = await fetch(
+    `/api/opportunities/${encodeURIComponent(opportunityId)}/premium-report`,
+    {
+      headers,
+      cache: 'no-store',
+    }
+  );
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.error || 'Premium Opportunity Report access is locked.');
+  }
+  return data as UnlockedPremiumReport;
 }
 
 export async function initializePaystackCheckout(params: {

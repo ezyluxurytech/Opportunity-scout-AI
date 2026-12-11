@@ -74,6 +74,7 @@ export interface ChatMessage {
   text: string;
   timestamp: string;
   attachment?: string;
+  attachmentId?: string;
 }
 
 export interface Conversation {
@@ -109,7 +110,15 @@ export interface UserProfile {
   focusSectors: string[];
   preferredLocations: string[];
   ticketRange: string;
-  plan: 'Free' | 'Investor Premium' | 'Investor Enterprise';
+  plan:
+    | 'Free'
+    | 'Free Investor'
+    | 'Investor Premium'
+    | 'Investor Enterprise'
+    | 'Owner Free'
+    | 'Owner Starter'
+    | 'Owner Growth'
+    | 'Owner Enterprise';
 }
 
 export interface UserNotification {

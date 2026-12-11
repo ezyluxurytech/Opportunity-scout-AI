@@ -30,8 +30,9 @@ export const PublicLayout: React.FC<PublicLayoutProps> = ({
   const navLinks = [
     { label: 'Discover', to: ROUTES.discover },
     { label: 'How It Works', to: ROUTES.howItWorks },
+    { label: 'Pricing', to: ROUTES.pricing },
     { label: 'About', to: ROUTES.about },
-    { label: 'Login', to: ROUTES.login },
+    ...(!currentRole ? [{ label: 'Login', to: ROUTES.login }] : []),
   ];
 
   const isActive = (path: string) => {

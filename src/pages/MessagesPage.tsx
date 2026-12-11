@@ -1,7 +1,9 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { AccountRole, Conversation, Opportunity } from '../types';
 import { ROUTES } from '../lib/constants';
+import { isLiveSupabaseEnabled } from '../lib/supabase/client';
+import { getAuthorizedAttachmentDownloadUrl, isUuid } from '../services/supabaseData';
 import { BrandLogo } from '../components/BrandLogo';
 import { SafeImage } from '../components/SafeImage';
 
@@ -10,7 +12,11 @@ interface MessagesPageProps {
   conversations: Conversation[];
   activeConversationId: string;
   onSelectConversation: (id: string) => void;
-  onSendMessage: (conversationId: string, text: string, attachment?: string) => void;
+  onSendMessage: (
+    conversationId: string,
+    text: string,
+    attachment?: { fileName: string; file?: File | null }
+  ) => Promise<void> | void;
   opportunities: Opportunity[];
   onCreateConversation: (opp: Opportunity) => void;
 }
@@ -25,10 +31,15 @@ export const MessagesPage: React.FC<MessagesPageProps> = ({
   onCreateConversation,
 }) => {
   const navigate = useNavigate();
+  const liveSupabase = isLiveSupabaseEnabled();
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const active: Conversation | undefined =
     conversations.find((c) => c.id === activeConversationId) ?? conversations[0];
   const [draft, setDraft] = useState('');
-  const [attachment, setAttachment] = useState<string | null>(null);
+  const [attachmentFile, setAttachmentFile] = useState<File | null>(null);
+  const [sending, setSending] = useState(false);
+  const [downloadError, setDownloadError] = useState<string | null>(null);
+  const [downloadingAttachmentId, setDownloadingAttachmentId] = useState<string | null>(null);
   const [showNewModal, setShowNewModal] = useState(false);
 
   const dashboardRoute =
@@ -36,17 +47,54 @@ export const MessagesPage: React.FC<MessagesPageProps> = ({
       ? ROUTES.admin
       : currentRole === 'investor'
       ? ROUTES.investor
-      : currentRole === 'scout'
-      ? ROUTES.scout
       : ROUTES.owner;
 
-  const handleSend = (e: React.FormEvent) => {
+  const handleSend = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!active) return;
-    if (!draft.trim() && !attachment) return;
-    onSendMessage(active.id, draft.trim() || `Shared attachment: ${attachment}`, attachment ?? undefined);
+    if (!active || sending) return;
+    if (!draft.trim() && !attachmentFile) return;
+
+    setSending(true);
+    setDownloadError(null);
+    const fileToUpload = attachmentFile;
+    const textToSend = draft.trim() || `Shared attachment: ${fileToUpload?.name ?? 'document'}`;
     setDraft('');
-    setAttachment(null);
+    setAttachmentFile(null);
+    if (fileInputRef.current) {
+      fileInputRef.current.value = '';
+    }
+    try {
+      await onSendMessage(
+        active.id,
+        textToSend,
+        fileToUpload ? { fileName: fileToUpload.name, file: fileToUpload } : undefined
+      );
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const handleDownloadAttachment = async (attachmentId: string, fallbackName: string) => {
+    if (!isUuid(attachmentId) || downloadingAttachmentId) return;
+    setDownloadingAttachmentId(attachmentId);
+    setDownloadError(null);
+    try {
+      const { signedUrl, fileName } = await getAuthorizedAttachmentDownloadUrl(attachmentId);
+      const anchor = document.createElement('a');
+      anchor.href = signedUrl;
+      anchor.download = fileName || fallbackName;
+      anchor.rel = 'noopener noreferrer';
+      anchor.target = '_blank';
+      document.body.appendChild(anchor);
+      anchor.click();
+      document.body.removeChild(anchor);
+    } catch (err: unknown) {
+      setDownloadError(
+        err instanceof Error ? err.message : 'Unable to download this attachment right now.'
+      );
+    } finally {
+      setDownloadingAttachmentId(null);
+    }
   };
 
   return (
@@ -185,10 +233,26 @@ export const MessagesPage: React.FC<MessagesPageProps> = ({
                     >
                       <p className="font-body text-body-md">{msg.text}</p>
                       {msg.attachment && (
-                        <p className="mt-1.5 text-body-sm underline flex items-center gap-1">
-                          <span className="material-symbols-outlined text-[15px]">attach_file</span>
-                          {msg.attachment}
-                        </p>
+                        msg.attachmentId && liveSupabase ? (
+                          <button
+                            type="button"
+                            disabled={downloadingAttachmentId === msg.attachmentId}
+                            onClick={() => handleDownloadAttachment(msg.attachmentId!, msg.attachment!)}
+                            className="mt-1.5 text-body-sm underline flex items-center gap-1 cursor-pointer disabled:opacity-60"
+                          >
+                            <span className="material-symbols-outlined text-[15px]" aria-hidden="true">attach_file</span>
+                            <span>
+                              {downloadingAttachmentId === msg.attachmentId
+                                ? 'Preparing download...'
+                                : msg.attachment}
+                            </span>
+                          </button>
+                        ) : (
+                          <p className="mt-1.5 text-body-sm underline flex items-center gap-1">
+                            <span className="material-symbols-outlined text-[15px]" aria-hidden="true">attach_file</span>
+                            {msg.attachment}
+                          </p>
+                        )
                       )}
                       <p
                         className={`font-mono text-label-sm text-right mt-1 tabular-nums ${
@@ -203,18 +267,43 @@ export const MessagesPage: React.FC<MessagesPageProps> = ({
               </div>
 
               <form onSubmit={handleSend} className="p-4 border-t border-light-outline-variant dark:border-dark-outline-variant flex flex-col gap-2">
-                {attachment && (
-                  <div className="flex items-center justify-between bg-light-surface-container-low px-3 py-1.5 rounded text-body-sm">
-                    <span>Attached: {attachment}</span>
-                    <button type="button" onClick={() => setAttachment(null)} className="text-light-primary font-semibold cursor-pointer">
+                {downloadError && (
+                  <div role="alert" className="bg-light-error-container text-light-on-error-container px-3 py-1.5 rounded text-body-sm">
+                    {downloadError}
+                  </div>
+                )}
+                {attachmentFile && (
+                  <div className="flex items-center justify-between bg-light-surface-container-low dark:bg-dark-surface-container-low px-3 py-1.5 rounded text-body-sm">
+                    <span className="truncate">
+                      Attached: {attachmentFile.name} ({Math.max(1, Math.round(attachmentFile.size / 1024))} KB)
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAttachmentFile(null);
+                        if (fileInputRef.current) fileInputRef.current.value = '';
+                      }}
+                      className="text-light-primary font-semibold cursor-pointer shrink-0 ml-2"
+                    >
                       Remove
                     </button>
                   </div>
                 )}
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept=".pdf,.png,.jpg,.jpeg,.webp,.docx,.xlsx"
+                  className="hidden"
+                  onChange={(e) => {
+                    const selected = e.target.files?.[0] ?? null;
+                    setAttachmentFile(selected);
+                  }}
+                />
                 <div className="flex items-center gap-3">
                   <input
                     type="text"
                     value={draft}
+                    disabled={sending}
                     onChange={(e) => setDraft(e.target.value)}
                     placeholder="Type a message..."
                     aria-label="Type a message"
@@ -223,15 +312,17 @@ export const MessagesPage: React.FC<MessagesPageProps> = ({
                   <button
                     type="button"
                     aria-label="Attach file"
-                    onClick={() => setAttachment('Investment_Terms_Draft.pdf')}
-                    className="w-10 h-10 rounded-full hover:bg-light-surface-container-low flex items-center justify-center text-light-on-surface-variant cursor-pointer"
+                    disabled={sending}
+                    onClick={() => fileInputRef.current?.click()}
+                    className="w-10 h-10 rounded-full hover:bg-light-surface-container-low dark:hover:bg-dark-surface-container-low flex items-center justify-center text-light-on-surface-variant cursor-pointer disabled:opacity-60"
                   >
                     <span className="material-symbols-outlined text-[20px]" aria-hidden="true">attach_file</span>
                   </button>
                   <button
                     type="submit"
                     aria-label="Send message"
-                    className="w-10 h-10 rounded-full bg-light-primary text-light-on-primary hover:bg-light-primary-container flex items-center justify-center cursor-pointer"
+                    disabled={sending}
+                    className="w-10 h-10 rounded-full bg-light-primary text-light-on-primary hover:bg-light-primary-container flex items-center justify-center cursor-pointer disabled:opacity-60"
                   >
                     <span className="material-symbols-outlined text-[20px]" aria-hidden="true">send</span>
                   </button>
@@ -303,7 +394,7 @@ export const MessagesPage: React.FC<MessagesPageProps> = ({
                 </button>
                 <button
                   type="button"
-                  onClick={() => navigate(ROUTES.opportunityDetails(active.opportunityId))}
+                  onClick={() => navigate(`${ROUTES.opportunityDetails(active.opportunityId)}?tab=Documents`)}
                   className="w-full py-2.5 px-4 rounded bg-light-surface-container-lowest dark:bg-dark-surface-container border border-light-outline-variant text-light-on-surface dark:text-dark-on-surface hover:bg-light-surface-container font-body text-label-lg cursor-pointer"
                 >
                   Documents
@@ -335,29 +426,47 @@ export const MessagesPage: React.FC<MessagesPageProps> = ({
                 <span className="material-symbols-outlined text-[20px]">close</span>
               </button>
             </div>
+            {liveSupabase && (
+              <p className="font-body text-body-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                Private conversations open automatically once an Express Interest request is approved by the Opportunity Owner. Select an opportunity below to open its existing thread or submit an interest request.
+              </p>
+            )}
             <div className="flex flex-col divide-y divide-light-outline-variant">
               {opportunities.length === 0 ? (
                 <p className="py-4 text-body-sm text-light-on-surface-variant">
                   No published opportunities are available to start a conversation yet.
                 </p>
               ) : (
-                opportunities.slice(0, 4).map((opp) => (
-                  <button
-                    key={opp.id}
-                    type="button"
-                    onClick={() => {
-                      onCreateConversation(opp);
-                      setShowNewModal(false);
-                    }}
-                    className="py-3 text-left flex items-center justify-between hover:bg-light-surface-container-low px-2 rounded cursor-pointer"
-                  >
-                    <div>
-                      <p className="font-body text-label-lg">{opp.ownerName}</p>
-                      <p className="font-body text-body-sm text-light-on-surface-variant">{opp.title} · {opp.location}</p>
-                    </div>
-                    <span className="material-symbols-outlined text-[18px] text-light-primary">arrow_forward</span>
-                  </button>
-                ))
+                opportunities.slice(0, 4).map((opp) => {
+                  const existingConv = conversations.find((c) => c.opportunityId === opp.id);
+                  return (
+                    <button
+                      key={opp.id}
+                      type="button"
+                      onClick={() => {
+                        setShowNewModal(false);
+                        if (existingConv) {
+                          onSelectConversation(existingConv.id);
+                        } else if (liveSupabase) {
+                          navigate(ROUTES.opportunityDetails(opp.id));
+                        } else {
+                          onCreateConversation(opp);
+                        }
+                      }}
+                      className="py-3 text-left flex items-center justify-between hover:bg-light-surface-container-low dark:hover:bg-dark-surface-container-low px-2 rounded cursor-pointer"
+                    >
+                      <div>
+                        <p className="font-body text-label-lg">{opp.ownerName}</p>
+                        <p className="font-body text-body-sm text-light-on-surface-variant">
+                          {opp.title} · {opp.location}
+                        </p>
+                      </div>
+                      <span className="text-label-sm text-light-primary font-semibold shrink-0 ml-2">
+                        {existingConv ? 'Open Thread' : liveSupabase ? 'Express Interest →' : 'Message →'}
+                      </span>
+                    </button>
+                  );
+                })
               )}
             </div>
           </div>

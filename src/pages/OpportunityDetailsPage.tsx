@@ -1,5 +1,5 @@
-import React, { useState } from 'react';
-import { Link, useNavigate, useParams } from 'react-router-dom';
+import React, { useEffect, useState } from 'react';
+import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import {
   ArrowLeft,
   Bookmark,
@@ -15,8 +15,9 @@ import {
   MapPin,
   X,
 } from 'lucide-react';
-import { Opportunity, OpportunityDocument } from '../types';
+import { AccountRole, Opportunity, OpportunityDocument } from '../types';
 import { ROUTES } from '../lib/constants';
+import { PAYMENT_VS_INVESTMENT_DISCLAIMER, PREMIUM_REPORT_DEFINITION } from '../lib/plans';
 import { expressInterestSchema } from '../lib/validation';
 import { BrandLogo } from '../components/BrandLogo';
 import { Button } from '../components/ui/button';
@@ -24,29 +25,43 @@ import { Textarea } from '../components/ui/input';
 import { SafeImage } from '../components/SafeImage';
 import { isLiveSupabaseEnabled } from '../lib/supabase/client';
 import { getAuthorizedDocumentDownloadUrl, isUuid } from '../services/supabaseData';
-import { initializePaystackCheckout } from '../services/payments';
+import {
+  fetchUnlockedPremiumReport,
+  initializePaystackCheckout,
+  type UnlockedPremiumReport,
+  type UserEntitlements,
+} from '../services/payments';
 
 interface OpportunityDetailsPageProps {
   opportunities: Opportunity[];
   savedIds: string[];
   isAuthenticated?: boolean;
+  currentRole?: AccountRole | null;
+  entitlements?: UserEntitlements | null;
   onToggleSave: (id: string) => void;
-  onExpressInterest: (oppId: string, ticketSize: string, message: string) => void;
+  onExpressInterest: (oppId: string, ticketSize: string, message: string) => Promise<void> | void;
 }
 
 export const OpportunityDetailsPage: React.FC<OpportunityDetailsPageProps> = ({
   opportunities,
   savedIds,
   isAuthenticated = false,
+  currentRole = null,
+  entitlements = null,
   onToggleSave,
   onExpressInterest,
 }) => {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
 
   const opportunity = opportunities.find((o) => o.id === id);
 
-  const [activeTab, setActiveTab] = useState<'Overview' | 'Documents' | 'Evaluation'>('Overview');
+  const requestedTab = searchParams.get('tab');
+  const initialTab: 'Overview' | 'Documents' | 'Evaluation' =
+    requestedTab === 'Documents' || requestedTab === 'Evaluation' ? requestedTab : 'Overview';
+
+  const [activeTab, setActiveTab] = useState<'Overview' | 'Documents' | 'Evaluation'>(initialTab);
   const [showInterestModal, setShowInterestModal] = useState(false);
   const [showProfileModal, setShowProfileModal] = useState(false);
   const [previewDoc, setPreviewDoc] = useState<OpportunityDocument | null>(null);
@@ -58,7 +73,45 @@ export const OpportunityDetailsPage: React.FC<OpportunityDetailsPageProps> = ({
   const [interestMessage, setInterestMessage] = useState('');
   const [formError, setFormError] = useState<string | null>(null);
   const [interestSubmitted, setInterestSubmitted] = useState(false);
+  const [interestSubmitting, setInterestSubmitting] = useState(false);
+  const [unlockedReportData, setUnlockedReportData] = useState<UnlockedPremiumReport | null>(null);
   const liveSupabase = isLiveSupabaseEnabled();
+
+  useEffect(() => {
+    if (requestedTab === 'Documents' || requestedTab === 'Evaluation' || requestedTab === 'Overview') {
+      setActiveTab(requestedTab);
+    }
+  }, [requestedTab]);
+
+  const isReportUnlockedByEntitlement = Boolean(
+    opportunity && entitlements?.unlockedReportOpportunityIds.includes(opportunity.id)
+  );
+
+  useEffect(() => {
+    if (
+      !opportunity ||
+      !liveSupabase ||
+      !isAuthenticated ||
+      !isUuid(opportunity.id) ||
+      (!isReportUnlockedByEntitlement && currentRole !== 'admin')
+    ) {
+      setUnlockedReportData(null);
+      return;
+    }
+
+    let active = true;
+    void fetchUnlockedPremiumReport(opportunity.id)
+      .then((report) => {
+        if (active) setUnlockedReportData(report);
+      })
+      .catch(() => {
+        if (active) setUnlockedReportData(null);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [opportunity?.id, liveSupabase, isAuthenticated, isReportUnlockedByEntitlement, currentRole]);
 
   const handleUnlockPremiumReport = async () => {
     if (!opportunity || reportPayLoading) return;
@@ -133,9 +186,21 @@ export const OpportunityDetailsPage: React.FC<OpportunityDetailsPageProps> = ({
   }
 
   const isSaved = savedIds.includes(opportunity.id);
+  const isReportUnlocked = isReportUnlockedByEntitlement || Boolean(unlockedReportData?.unlocked);
+  const effectiveInvestmentThesis =
+    unlockedReportData?.investmentThesis ??
+    (!liveSupabase && isReportUnlocked ? opportunity.aiAnalysis.investmentThesis : undefined);
+  const effectiveRiskConsiderations =
+    unlockedReportData?.riskConsiderations ??
+    (!liveSupabase && isReportUnlocked ? opportunity.aiAnalysis.riskConsiderations : undefined);
+  const canPurchaseReport =
+    !liveSupabase ||
+    currentRole === 'admin' ||
+    Boolean(entitlements?.limits.canPurchasePremiumReports);
 
-  const handleSubmitInterest = (e: React.FormEvent) => {
+  const handleSubmitInterest = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (interestSubmitting) return;
     setFormError(null);
     const parsed = expressInterestSchema.safeParse({
       ticketSize,
@@ -145,13 +210,24 @@ export const OpportunityDetailsPage: React.FC<OpportunityDetailsPageProps> = ({
       setFormError(parsed.error.issues[0]?.message ?? 'Please check your input.');
       return;
     }
-    onExpressInterest(opportunity.id, parsed.data.ticketSize, parsed.data.message);
-    setInterestSubmitted(true);
-    setTimeout(() => {
-      setShowInterestModal(false);
-      setInterestSubmitted(false);
-      setInterestMessage('');
-    }, 1500);
+    setInterestSubmitting(true);
+    try {
+      await onExpressInterest(opportunity.id, parsed.data.ticketSize, parsed.data.message);
+      setInterestSubmitted(true);
+      setTimeout(() => {
+        setShowInterestModal(false);
+        setInterestSubmitted(false);
+        setInterestMessage('');
+      }, 1500);
+    } catch (err: unknown) {
+      setFormError(
+        err instanceof Error
+          ? err.message
+          : 'Unable to submit your interest request right now.'
+      );
+    } finally {
+      setInterestSubmitting(false);
+    }
   };
 
   return (
@@ -330,34 +406,46 @@ export const OpportunityDetailsPage: React.FC<OpportunityDetailsPageProps> = ({
                     {opportunity.documents.length} files
                   </span>
                 </div>
-                <div className="divide-y divide-light-outline-variant dark:divide-dark-outline-variant border border-light-outline-variant dark:border-dark-outline-variant rounded-md">
-                  {opportunity.documents.map((doc) => (
-                    <div key={doc.id} className="p-4 flex flex-wrap items-center justify-between gap-4">
-                      <div className="flex items-start gap-3">
-                        <FileText className="w-5 h-5 text-light-primary shrink-0 mt-0.5" aria-hidden="true" />
-                        <div>
-                          <p className="font-body text-title-md text-charcoal dark:text-dark-on-surface">
-                            {doc.title}
-                          </p>
-                          <p className="font-body text-body-sm text-light-on-surface-variant">
-                            {doc.type} · <span className="font-mono tabular-nums">{doc.size}</span> · {doc.accessLevel}
-                          </p>
+                {opportunity.documents.length === 0 ? (
+                  <div className="p-8 text-center rounded-md border border-light-outline-variant dark:border-dark-outline-variant bg-light-surface-container-low dark:bg-dark-surface-container-low flex flex-col items-center gap-2">
+                    <FileText className="w-6 h-6 text-light-on-surface-variant" aria-hidden="true" />
+                    <p className="font-body text-title-md text-charcoal dark:text-dark-on-surface">
+                      No Supporting Documents Uploaded Yet
+                    </p>
+                    <p className="font-body text-body-sm text-light-on-surface-variant dark:text-dark-on-surface-variant max-w-md">
+                      Express interest to connect with the opportunity owner and request due-diligence files privately.
+                    </p>
+                  </div>
+                ) : (
+                  <div className="divide-y divide-light-outline-variant dark:divide-dark-outline-variant border border-light-outline-variant dark:border-dark-outline-variant rounded-md">
+                    {opportunity.documents.map((doc) => (
+                      <div key={doc.id} className="p-4 flex flex-wrap items-center justify-between gap-4">
+                        <div className="flex items-start gap-3">
+                          <FileText className="w-5 h-5 text-light-primary shrink-0 mt-0.5" aria-hidden="true" />
+                          <div>
+                            <p className="font-body text-title-md text-charcoal dark:text-dark-on-surface">
+                              {doc.title}
+                            </p>
+                            <p className="font-body text-body-sm text-light-on-surface-variant">
+                              {doc.type} · <span className="font-mono tabular-nums">{doc.size}</span> · {doc.accessLevel}
+                            </p>
+                          </div>
                         </div>
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          onClick={() => {
+                            setDocDownloadError(null);
+                            setPreviewDoc(doc);
+                          }}
+                        >
+                          {doc.accessLevel === 'Public Preview' ? 'Preview Summary' : 'Request Access'}
+                        </Button>
                       </div>
-                      <Button
-                        type="button"
-                        variant="outline"
-                        size="sm"
-                        onClick={() => {
-                          setDocDownloadError(null);
-                          setPreviewDoc(doc);
-                        }}
-                      >
-                        {doc.accessLevel === 'Public Preview' ? 'Preview Summary' : 'Request Access'}
-                      </Button>
-                    </div>
-                  ))}
-                </div>
+                    ))}
+                  </div>
+                )}
               </section>
             )}
 
@@ -372,7 +460,7 @@ export const OpportunityDetailsPage: React.FC<OpportunityDetailsPageProps> = ({
                       Status: {opportunity.aiAnalysis.analysisDate}
                     </p>
                   </div>
-                  <Link to={`${ROUTES.aiAnalysis}?id=${opportunity.id}`}>
+                  <Link to={`${ROUTES.aiAnalysis}?opportunity=${opportunity.id}`}>
                     <Button type="button" variant="primary" size="sm">
                       Open Full Evaluation Workspace
                     </Button>
@@ -380,14 +468,57 @@ export const OpportunityDetailsPage: React.FC<OpportunityDetailsPageProps> = ({
                 </div>
 
                 <div className="p-5 rounded bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant flex flex-col gap-4">
+                  {isReportUnlocked && (
+                    <div
+                      role="status"
+                      className="rounded-md bg-success-container border border-success text-on-success-container px-4 py-3 flex items-start gap-2.5 text-body-sm"
+                    >
+                      <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+                      <div>
+                        <p className="font-semibold">
+                          Premium Opportunity Report Unlocked (Permanent Access)
+                        </p>
+                        <p>
+                          You have permanent access to this structured due-diligence packet—even if your monthly Investor subscription expires in the future.
+                        </p>
+                      </div>
+                    </div>
+                  )}
+
                   <div>
                     <h3 className="font-body text-label-lg text-charcoal dark:text-dark-on-surface mb-1">
-                      Summary
+                      Executive Summary
                     </h3>
                     <p className="font-body text-body-md text-light-on-surface-variant dark:text-dark-on-surface-variant">
                       {opportunity.aiAnalysis.summary}
                     </p>
                   </div>
+
+                  {isReportUnlocked && effectiveInvestmentThesis && (
+                    <div>
+                      <h3 className="font-body text-label-lg text-charcoal dark:text-dark-on-surface mb-1">
+                        Investment Thesis &amp; Alignment
+                      </h3>
+                      <p className="font-body text-body-md text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                        {effectiveInvestmentThesis}
+                      </p>
+                    </div>
+                  )}
+
+                  {isReportUnlocked &&
+                    effectiveRiskConsiderations &&
+                    effectiveRiskConsiderations.length > 0 && (
+                      <div>
+                        <h3 className="font-body text-label-lg text-charcoal dark:text-dark-on-surface mb-1">
+                          Key Risk Considerations
+                        </h3>
+                        <ul className="list-disc list-inside text-body-md text-light-on-surface-variant space-y-1">
+                          {effectiveRiskConsiderations.map((risk) => (
+                            <li key={risk}>{risk}</li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
 
                   <div>
                     <h3 className="font-body text-label-lg text-charcoal dark:text-dark-on-surface mb-1">
@@ -487,44 +618,109 @@ export const OpportunityDetailsPage: React.FC<OpportunityDetailsPageProps> = ({
               </dl>
             </section>
 
-            {/* Premium Due-Diligence Report (Paystack NGN) */}
+            {/* Premium Opportunity Report (Paystack NGN — Separate One-Time Add-On) */}
             {!opportunity.isSampleData && (
-              <section className="bg-light-surface-container-lowest dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant rounded-md p-6 flex flex-col gap-3">
+              <section className="bg-light-surface-container-lowest dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant rounded-md p-6 flex flex-col gap-4">
                 <div className="flex items-center justify-between gap-2">
-                  <h2 className="font-body text-title-md text-charcoal dark:text-dark-on-surface">
-                    Premium Due-Diligence Report
-                  </h2>
-                  <span className="font-mono text-title-md text-light-primary dark:text-dark-primary tabular-nums">
-                    ₦15,000
+                  <div>
+                    <h2 className="font-body text-title-md text-charcoal dark:text-dark-on-surface">
+                      {PREMIUM_REPORT_DEFINITION.name}
+                    </h2>
+                    <p className="font-body text-label-sm text-light-on-surface-variant">
+                      One-time per opportunity · Separate from monthly plans
+                    </p>
+                  </div>
+                  <span className="font-mono text-title-md font-semibold text-light-primary dark:text-dark-primary tabular-nums shrink-0">
+                    {PREMIUM_REPORT_DEFINITION.priceDisplay}
                   </span>
                 </div>
-                <p className="font-body text-body-sm text-light-on-surface-variant">
-                  One-time Paystack NGN checkout for an expanded due-diligence packet and structured risk assessment for this listing.
-                </p>
-                {reportPayError && (
-                  <p role="alert" className="text-body-sm text-light-error">
-                    {reportPayError}
-                  </p>
+
+                {isReportUnlocked ? (
+                  <div className="flex flex-col gap-3">
+                    <div className="rounded bg-success-container border border-success text-on-success-container p-3 text-body-sm flex items-start gap-2">
+                      <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+                      <span>
+                        <strong>Report Unlocked:</strong> You retain permanent access to this opportunity report even after a monthly subscription expires.
+                      </span>
+                    </div>
+                    <Button
+                      type="button"
+                      variant="primary"
+                      className="w-full"
+                      onClick={() => setActiveTab('Evaluation')}
+                    >
+                      View Unlocked Report
+                    </Button>
+                  </div>
+                ) : (
+                  <>
+                    <p className="font-body text-body-sm text-light-on-surface-variant">
+                      {PREMIUM_REPORT_DEFINITION.summary}
+                    </p>
+
+                    <div className="flex flex-col gap-1.5">
+                      <p className="font-body text-label-sm font-semibold text-charcoal dark:text-dark-on-surface uppercase tracking-wide">
+                        What This Report Contains
+                      </p>
+                      <ul className="flex flex-col gap-1.5 text-body-sm text-light-on-surface-variant">
+                        {PREMIUM_REPORT_DEFINITION.includedContents.map((item) => (
+                          <li key={item} className="flex items-start gap-1.5">
+                            <CheckCircle2 className="w-3.5 h-3.5 text-success shrink-0 mt-1" aria-hidden="true" />
+                            <span>{item}</span>
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+
+                    <div className="rounded bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant p-3 text-body-sm text-light-on-surface-variant space-y-1">
+                      <p>
+                        <strong>Eligibility:</strong> {PREMIUM_REPORT_DEFINITION.eligibilityRequirement}
+                      </p>
+                      <p>
+                        <strong>Permanent Access:</strong> {PREMIUM_REPORT_DEFINITION.retentionGuarantee}
+                      </p>
+                    </div>
+
+                    {reportPayError && (
+                      <p role="alert" className="text-body-sm text-light-error">
+                        {reportPayError}
+                      </p>
+                    )}
+
+                    {liveSupabase && isAuthenticated && !canPurchaseReport ? (
+                      <Link to={`${ROUTES.pricing}?tab=investor`}>
+                        <Button type="button" variant="outline" className="w-full">
+                          Upgrade to Investor Premium to Unlock Reports
+                        </Button>
+                      </Link>
+                    ) : (
+                      <Button
+                        type="button"
+                        variant="primary"
+                        className="w-full"
+                        disabled={reportPayLoading}
+                        onClick={() => void handleUnlockPremiumReport()}
+                      >
+                        {reportPayLoading ? (
+                          <>
+                            <Loader2 className="w-4 h-4 animate-spin" />
+                            <span>Redirecting to Paystack...</span>
+                          </>
+                        ) : (
+                          <>
+                            <CreditCard className="w-4 h-4" />
+                            <span>Unlock Report — ₦15,000 (Paystack NGN)</span>
+                          </>
+                        )}
+                      </Button>
+                    )}
+
+                    <p className="font-body text-label-sm text-light-on-surface-variant">
+                      {PAYMENT_VS_INVESTMENT_DISCLAIMER.points[1]}{' '}
+                      {PAYMENT_VS_INVESTMENT_DISCLAIMER.points[2]}
+                    </p>
+                  </>
                 )}
-                <Button
-                  type="button"
-                  variant="primary"
-                  className="w-full"
-                  disabled={reportPayLoading}
-                  onClick={() => void handleUnlockPremiumReport()}
-                >
-                  {reportPayLoading ? (
-                    <>
-                      <Loader2 className="w-4 h-4 animate-spin" />
-                      <span>Redirecting to Paystack...</span>
-                    </>
-                  ) : (
-                    <>
-                      <CreditCard className="w-4 h-4" />
-                      <span>Pay with Paystack (NGN)</span>
-                    </>
-                  )}
-                </Button>
               </section>
             )}
           </aside>
@@ -553,7 +749,37 @@ export const OpportunityDetailsPage: React.FC<OpportunityDetailsPageProps> = ({
                 <X className="w-5 h-5" />
               </button>
             </div>
-            {interestSubmitted ? (
+            {liveSupabase && !isAuthenticated ? (
+              <div className="flex flex-col gap-4">
+                <p className="font-body text-body-md text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                  Sign in with an Investor account to send an interest request and request confidential due-diligence access from the opportunity owner.
+                </p>
+                <div className="flex flex-wrap items-center justify-end gap-3 pt-2">
+                  <Button type="button" variant="outline" onClick={() => setShowInterestModal(false)}>
+                    Close
+                  </Button>
+                  <Link
+                    to={`${ROUTES.login}?redirect=${encodeURIComponent(ROUTES.opportunityDetails(opportunity.id))}`}
+                    onClick={() => setShowInterestModal(false)}
+                  >
+                    <Button type="button" variant="primary">
+                      Sign In as Investor
+                    </Button>
+                  </Link>
+                </div>
+              </div>
+            ) : liveSupabase && currentRole === 'owner' ? (
+              <div className="flex flex-col gap-4">
+                <p className="font-body text-body-md text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                  Express Interest requests are available to Investor accounts. You are currently signed in as an Opportunity Owner.
+                </p>
+                <div className="flex items-center justify-end pt-2">
+                  <Button type="button" variant="outline" onClick={() => setShowInterestModal(false)}>
+                    Close
+                  </Button>
+                </div>
+              </div>
+            ) : interestSubmitted ? (
               <div role="status" className="bg-success-container border border-success rounded-md p-5 flex items-center gap-3 text-on-success-container">
                 <CheckCircle2 className="w-6 h-6 shrink-0" />
                 <div>
@@ -568,8 +794,16 @@ export const OpportunityDetailsPage: React.FC<OpportunityDetailsPageProps> = ({
             ) : (
               <form onSubmit={handleSubmitInterest} noValidate className="flex flex-col gap-4">
                 {formError && (
-                  <div role="alert" className="bg-light-error-container text-light-on-error-container px-4 py-2.5 rounded text-body-sm">
-                    {formError}
+                  <div role="alert" className="bg-light-error-container text-light-on-error-container px-4 py-2.5 rounded text-body-sm flex flex-col gap-1.5">
+                    <span>{formError}</span>
+                    {formError.toLowerCase().includes('subscription') && (
+                      <Link
+                        to={`${ROUTES.pricing}?tab=investor`}
+                        className="font-semibold underline"
+                      >
+                        View Investor Subscription Plans →
+                      </Link>
+                    )}
                   </div>
                 )}
                 <label className="flex flex-col gap-1.5">
@@ -599,8 +833,8 @@ export const OpportunityDetailsPage: React.FC<OpportunityDetailsPageProps> = ({
                   <Button type="button" variant="outline" onClick={() => setShowInterestModal(false)}>
                     Cancel
                   </Button>
-                  <Button type="submit" variant="primary">
-                    Send Interest Request
+                  <Button type="submit" variant="primary" disabled={interestSubmitting}>
+                    {interestSubmitting ? 'Submitting...' : 'Send Interest Request'}
                   </Button>
                 </div>
               </form>

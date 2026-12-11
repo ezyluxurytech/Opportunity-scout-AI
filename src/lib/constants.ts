@@ -41,7 +41,6 @@ export const ROUTES = {
   owner: '/owner',
   investor: '/investor',
   admin: '/admin',
-  scout: '/scout',
 } as const;
 
 export const OPPORTUNITY_CATEGORIES = ['Business', 'Ideas', 'Talent'] as const;
